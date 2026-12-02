@@ -1,0 +1,101 @@
+{
+  "time": 1000.0,
+  "front_number": 1,
+  "paired": true,
+  "missing": [],
+  "cameras": {
+    "front": {
+      "time": 1000.0,
+      "number": 1,
+      "device_number": 1,
+      "clock": "host_arrival",
+      "delta_ms": 0.0
+    },
+    "left_wrist": {
+      "time": 1000.0,
+      "number": 1,
+      "device_number": 1,
+      "clock": "host_arrival",
+      "delta_ms": 0.0
+    },
+    "right_wrist": {
+      "time": 1000.0,
+      "number": 1,
+      "device_number": 1,
+      "clock": "host_arrival",
+      "delta_ms": 0.0
+    }
+  },
+  "arms": {
+    "left": {
+      "axes": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        40.0
+      ],
+      "gripper_unit": "mm",
+      "joint_time": 1000.0,
+      "joint_delta_ms": 0.0,
+      "joint_span_ms": 2.0,
+      "gripper_time": 1000.0,
+      "gripper_delta_ms": 0.0
+    },
+    "right": {
+      "axes": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        40.0
+      ],
+      "gripper_unit": "mm",
+      "joint_time": 1000.0,
+      "joint_delta_ms": 0.0,
+      "joint_span_ms": 2.0,
+      "gripper_time": 1000.0,
+      "gripper_delta_ms": 0.0
+    }
+  },
+  "targets": {
+    "left": {
+      "axes": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "gripper_unit": null,
+      "joint_time": null,
+      "joint_delta_ms": null,
+      "joint_span_ms": null,
+      "gripper_time": null,
+      "gripper_delta_ms": null
+    },
+    "right": {
+      "axes": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "gripper_unit": null,
+      "joint_time": null,
+      "joint_delta_ms": null,
+      "joint_span_ms": null,
+      "gripper_time": null,
+      "gripper_delta_ms": null
+    }
+  }
+}

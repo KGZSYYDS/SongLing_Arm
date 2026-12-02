@@ -1,0 +1,8 @@
+{
+  "status": "passed",
+  "full_model": true,
+  "parameter_leaves": 51,
+  "parameter_count": 3353433872,
+  "weights_allocated": false,
+  "full_training_tested": false
+}

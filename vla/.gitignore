@@ -1,0 +1,9 @@
+.venv/
+.cache/
+__pycache__/
+*.pyc
+pretrained/pi05_base/
+pretrained/*.model
+checkpoints/
+data/
+wandb/

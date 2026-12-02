@@ -1,0 +1,6 @@
+# Install from the data-collecting directory.
+-e ../piper_sdk
+-e .[hardware,data]
+zarr<3
+numcodecs<0.16
+PyYAML>=6

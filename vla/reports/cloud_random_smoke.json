@@ -1,0 +1,56 @@
+{
+  "status": "passed",
+  "checkpoint": null,
+  "pretrained": false,
+  "executable": "/root/.conda/envs/vla/bin/python",
+  "environment_prefix": "/root/.conda/envs/vla",
+  "full_parameter_training_tested": false,
+  "data": "synthetic environment test; no /share dataset",
+  "devices": [
+    "cuda:0"
+  ],
+  "stages": {
+    "construct_random_tiny_pi05": {
+      "seconds": 5.672853708267212
+    },
+    "sample_actions": {
+      "seconds": 1.546508550643921
+    },
+    "flow_matching_forward": {
+      "seconds": 2.538045883178711
+    },
+    "backward": {
+      "seconds": 5.292720794677734
+    },
+    "updated_forward": {
+      "seconds": 2.3271665573120117
+    }
+  },
+  "predicted_action_shape": [
+    1,
+    50,
+    32
+  ],
+  "prediction_abs_max": 5.356688499450684,
+  "loss": 2.1754262447357178,
+  "update": {
+    "scope": "all parameters of reduced model",
+    "trainable_parameters": 16964960,
+    "loss_before": 2.1754262447357178,
+    "loss_after": 2.1622185707092285,
+    "gradient_norm": 1.490277886390686,
+    "parameter_change": 0.02138420008122921
+  },
+  "device_memory_stats": {
+    "num_allocs": 2782,
+    "bytes_in_use": 486612992,
+    "peak_bytes_in_use": 686202624,
+    "largest_alloc_size": 70942720,
+    "bytes_limit": 18937970688,
+    "bytes_reserved": 0,
+    "peak_bytes_reserved": 0,
+    "largest_free_block_bytes": 0,
+    "pool_bytes": 1075838976,
+    "peak_pool_bytes": 1075838976
+  }
+}

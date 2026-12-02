@@ -1,0 +1,38 @@
+{
+  "status": "passed",
+  "config": "pi05_piper_full",
+  "all_parameters_trainable": true,
+  "executable": "/root/.conda/envs/vla/bin/python",
+  "environment_prefix": "/root/.conda/envs/vla",
+  "parameter_count": 3353433872,
+  "parameters": {
+    "elements": 3353433872,
+    "bytes": 13413735488,
+    "dtypes": [
+      "float32"
+    ]
+  },
+  "gradients_expected": {
+    "elements": 3353433872,
+    "bytes": 13413735488,
+    "dtypes": [
+      "float32"
+    ]
+  },
+  "optimizer_state": {
+    "elements": 6706867746,
+    "bytes": 26827470984,
+    "dtypes": [
+      "float32",
+      "int32"
+    ]
+  },
+  "ema_enabled": true,
+  "ema_bytes": 13413735488,
+  "persistent_state_bytes_without_ema": 40241206472,
+  "persistent_state_bytes_with_ema": 53654941960,
+  "state_plus_gradient_reference_bytes": 67068677448,
+  "activation_bytes": "not included; depends on batch/images/tokens/rematerialization",
+  "actual_gpu_training_tested": false,
+  "note": "Abstract shapes from actual initializer and optimizer. Reference totals are not a measured XLA peak; buffer aliasing/donation may affect overlap."
+}

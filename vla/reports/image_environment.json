@@ -1,0 +1,55 @@
+{
+  "python": "3.11.18 (main, Oct 26 2026, 18:19:35) [GCC 14.3.0]",
+  "executable": "/root/.conda/envs/vla/bin/python",
+  "prefix": "/root/.conda/envs/vla",
+  "environment_kind": "conda",
+  "base_prefix": "/root/.conda/envs/vla",
+  "sys_path": [
+    "/root/vla/scripts",
+    "/root/.conda/envs/vla/lib/python3.11/site-packages/cv2",
+    "/root/.conda/envs/vla/lib/python311.zip",
+    "/root/.conda/envs/vla/lib/python3.11",
+    "/root/.conda/envs/vla/lib/python3.11/lib-dynload",
+    "/root/.conda/envs/vla/lib/python3.11/site-packages",
+    "/root/vla/src",
+    "/root/vla/packages/openpi-client/src",
+    "/root/.conda/envs/vla/lib/python3.11/site-packages/rerun_sdk",
+    "/tmp/tmpb9swrifl"
+  ],
+  "share_dependencies": [],
+  "versions": {
+    "openpi": "0.1.0",
+    "openpi-client": "0.1.0",
+    "torch": "2.7.1",
+    "torchvision": "0.22.1",
+    "jax": "0.5.3",
+    "jaxlib": "0.5.3",
+    "jax-cuda12-plugin": "0.5.3",
+    "jax-cuda12-pjrt": "0.5.3",
+    "flax": "0.10.2",
+    "optax": "0.2.4",
+    "orbax-checkpoint": "0.11.13",
+    "transformers": "4.53.2",
+    "lerobot": "0.1.0",
+    "numpy": "1.26.4",
+    "pip": "26.3"
+  },
+  "editable_sources": {
+    "openpi": "file:///root/vla",
+    "openpi-client": "file:///root/vla/packages/openpi-client"
+  },
+  "legacy_environment_references": [],
+  "model_source": "/root/vla/src/openpi/models/pi0_config.py",
+  "training_modules": {
+    "openpi.training.data_loader": "/root/vla/src/openpi/training/data_loader.py",
+    "openpi.training.config": "/root/vla/src/openpi/training/config.py",
+    "openpi.training.checkpoints": "/root/vla/src/openpi/training/checkpoints.py",
+    "train": "/root/vla/scripts/train.py"
+  },
+  "training_import_errors": {},
+  "pip_check": {
+    "returncode": 0,
+    "output": "No broken requirements found.\n"
+  },
+  "status": "passed"
+}

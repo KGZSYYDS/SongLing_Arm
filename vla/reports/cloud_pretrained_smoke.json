@@ -1,0 +1,61 @@
+{
+  "status": "passed",
+  "checkpoint": "/share/home/tm904895221620000/a1182997030/openpi-rlt/openpi-assets/checkpoints/pi05_base/params",
+  "pretrained": true,
+  "executable": "/root/.conda/envs/vla/bin/python",
+  "environment_prefix": "/root/.conda/envs/vla",
+  "full_parameter_training_tested": false,
+  "data": "synthetic environment test; no /share dataset",
+  "devices": [
+    "cuda:0"
+  ],
+  "stages": {
+    "restore_full_pretrained": {
+      "seconds": 9.331035375595093
+    },
+    "construct_full_pi05": {
+      "seconds": 0.5717978477478027
+    },
+    "sample_actions": {
+      "seconds": 2.9197726249694824
+    },
+    "flow_matching_forward": {
+      "seconds": 3.3924672603607178
+    },
+    "backward": {
+      "seconds": 3.4822609424591064
+    },
+    "updated_forward": {
+      "seconds": 3.020948648452759
+    }
+  },
+  "parameter_count": 3353433872,
+  "parameter_bytes": 6706867744,
+  "predicted_action_shape": [
+    1,
+    50,
+    32
+  ],
+  "prediction_abs_max": 0.13534367084503174,
+  "loss": 0.0011672533582895994,
+  "update": {
+    "scope": "action_out_proj only",
+    "trainable_parameters": 32800,
+    "loss_before": 0.0011759767076000571,
+    "loss_after": 0.000971299537923187,
+    "gradient_norm": 0.03466796875,
+    "parameter_change": 0.0184326171875
+  },
+  "device_memory_stats": {
+    "num_allocs": 425,
+    "bytes_in_use": 6900971776,
+    "peak_bytes_in_use": 14015380736,
+    "largest_alloc_size": 2415919104,
+    "bytes_limit": 18937970688,
+    "bytes_reserved": 0,
+    "peak_bytes_reserved": 0,
+    "largest_free_block_bytes": 0,
+    "pool_bytes": 17228103680,
+    "peak_pool_bytes": 17228103680
+  }
+}

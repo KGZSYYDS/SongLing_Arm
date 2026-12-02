@@ -1,0 +1,43 @@
+{
+  "status": "passed",
+  "training_frames": 2983,
+  "boundary_indices": [
+    0,
+    239,
+    240,
+    2982
+  ],
+  "batch_state": [
+    1,
+    32
+  ],
+  "batch_actions": [
+    1,
+    50,
+    32
+  ],
+  "prompt_tokens": 200,
+  "cameras": [
+    "base_0_rgb",
+    "left_wrist_0_rgb",
+    "right_wrist_0_rgb"
+  ],
+  "devices": [
+    "TFRT_CPU_0"
+  ],
+  "full_pretrained_training_tested": false,
+  "tiny_pi05": {
+    "loss_before": 2.5453736782073975,
+    "loss_after": 2.5433571338653564,
+    "gradient_norm": 1.9925241470336914,
+    "parameter_change": 0.0021397131495177746,
+    "seconds": 25.368576526641846,
+    "pretrained": false,
+    "reduced_siglip": true
+  },
+  "smoke_only": true,
+  "task_instructions": [
+    "Perform the demonstrated motion.",
+    "Perform the demonstrated motion."
+  ]
+}

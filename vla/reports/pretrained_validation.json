@@ -1,0 +1,8 @@
+{
+  "status": "passed",
+  "source": "gs://openpi-assets/checkpoints/pi05_base",
+  "checkpoint_files": 29,
+  "checkpoint_bytes": 12441749581,
+  "verification": "official MD5 or CRC32C for every checkpoint file; tokenizer MD5",
+  "tokenizer_bytes": 4264023
+}

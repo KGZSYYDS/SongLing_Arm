@@ -1,0 +1,73 @@
+# Local recordings and derived training data
+/data/
+/data.*
+/vla/data/
+datasets/
+lerobot_datasets/
+*.sqlite3
+*.sqlite3-*
+*.db
+*.zarr/
+*.npz
+*.npy
+
+# Model weights and training output
+/vla/pretrained/
+checkpoints/
+outputs/
+wandb/
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.model
+*.tflite
+
+# Local work, environments, build output and editor settings
+/.work/
+/.vscode/
+.venv/
+venv/
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+node_modules/
+build/
+dist/
+*.log
+*.partial
+*.chunks/
+
+# Optional reference checkouts; install runtime dependencies separately
+/APXinf-robo/
+/robonix/
+/librealsense/
+
+# Nested repositories must never contribute their history
+**/.git
+**/.git/**
+
+# Binary tools, archives and local secrets
+*.exe
+*.dll
+*.pyd
+*.so
+*.dylib
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+credentials.json
+/data-collecting/sudo
+.DS_Store
+Thumbs.db
