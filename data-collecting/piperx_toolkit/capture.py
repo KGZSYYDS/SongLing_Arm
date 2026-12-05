@@ -2,19 +2,17 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import closing
 from dataclasses import dataclass, field, replace
 import math
 import multiprocessing as mp
 from pathlib import Path
-from queue import Empty, Full, Queue
+from queue import Empty, Full
 import threading
 import time
 
 import numpy as np
 
-from ui.piper_debug_core import Profile
-from .arm_home import HomeRequest, home_follower
+from .can_input import can_frames
 from .env.cameras import CameraConfig, RealSenseCamera, load_realsense
 from .sync_episode import EpisodeStore, EpisodeWriter
 from .sync_monitor import (
@@ -328,30 +326,25 @@ def camera_worker(name: str, serial: str, args: CaptureSettings, monitor: Monito
         stop.wait(1)
 
 
-def can_worker(port: str, arms: dict[str, tuple[int, int]], requests: Queue, args: CaptureSettings,
+def can_worker(port: str, arms: dict[str, tuple[int, int | None]], args: CaptureSettings,
                monitor: Monitor, stop: threading.Event) -> None:
-    from .windows_can import can_frames
-
     def connected(label):
         for arm, (feedback, target) in arms.items():
-            monitor.set_status(arm, f"{label} · 0x{TARGET_IDS[0] + target:X} → 0x{JOINT_IDS[0] + feedback:X}")
+            follower = f"0x{JOINT_IDS[0] + feedback:X}"
+            target_label = f"0x{TARGET_IDS[0] + target:X} → " if target is not None else ""
+            monitor.set_status(arm, f"{label} · {target_label}{follower}")
 
     while not stop.is_set():
-        try:
-            request = requests.get_nowait()
-        except Empty:
-            pass
-        else:
-            home_follower(port, request, stop)
-            continue
         dispatch = {}
         for arm, (feedback, target) in arms.items():
             for leader, offset in ((False, feedback), (True, target)):
+                if offset is None:
+                    continue
                 assembler = JointAssembler(args.max_joint_span_ms / 1000, offset, leader=leader)
                 for address in (*assembler.joint_ids, assembler.gripper_id):
                     dispatch[address + offset] = (arm, assembler)
         try:
-            with closing(can_frames(port, stop, connected, interrupt=lambda: not requests.empty())) as frames:
+            with can_frames(port, stop, connected) as frames:
                 for address, payload, timestamp in frames:
                     if address not in dispatch:
                         continue
@@ -435,13 +428,10 @@ def camera_devices(*, timeout=10):
 
 
 class CaptureSession:
-    def __init__(self, store: EpisodeStore, cameras: dict[str, str], arms: dict[str, tuple[str, int, int]],
+    def __init__(self, store: EpisodeStore, cameras: dict[str, str], arms: dict[str, tuple[str, int, int | None]],
                  *, mock: bool = False):
         args = CaptureSettings(mock=mock)
         self.stop = threading.Event()
-        self.arm_bindings = {} if mock else dict(arms)
-        self.home_requests = {port: Queue() for port, _, _ in self.arm_bindings.values()}
-        self.home_request: HomeRequest | None = None
         workers = []
         if mock:
             self.monitor = Monitor(args, CAMERA_NAMES, ARM_NAMES, store)
@@ -450,14 +440,14 @@ class CaptureSession:
         else:
             self.monitor = Monitor(args, tuple(cameras), tuple(arms), store)
             self.monitor.layout["can_ids"] = {
-                name: [TARGET_IDS[0] + target, JOINT_IDS[0] + feedback]
+                name: ([TARGET_IDS[0] + target] if target is not None else []) + [JOINT_IDS[0] + feedback]
                 for name, (_, feedback, target) in arms.items()
             }
-            channels: dict[str, dict[str, tuple[int, int]]] = {}
+            channels: dict[str, dict[str, tuple[int, int | None]]] = {}
             for name, (port, feedback, target) in arms.items():
                 channels.setdefault(port, {})[name] = (feedback, target)
             workers.extend((camera_worker, (name, serial, args)) for name, serial in cameras.items())
-            workers.extend((can_worker, (port, bindings, self.home_requests[port], args))
+            workers.extend((can_worker, (port, bindings, args))
                            for port, bindings in channels.items())
         self.threads = [threading.Thread(target=target, args=(*values, self.monitor, self.stop), daemon=True)
                         for target, values in workers]
@@ -466,20 +456,8 @@ class CaptureSession:
 
     def disconnect(self):
         self.stop.set()
-        if self.home_request is not None:
-            self.home_request.cancel.set()
         if self.monitor.writer is not None:
             self.monitor.stop_episode()
-
-    def request_home(self, side):
-        if self.stop.is_set() or side not in self.arm_bindings:
-            raise RuntimeError("未连接目标从臂")
-        if self.home_request is not None and not self.home_request.done.is_set():
-            raise RuntimeError("已有回零操作")
-        port, feedback, control = self.arm_bindings[side]
-        request = HomeRequest(side, Profile("follower", feedback, control, 0))
-        self.home_request = request
-        self.home_requests[port].put_nowait(request)
 
     @property
     def stopped(self):

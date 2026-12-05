@@ -1,4 +1,4 @@
-"""Windows window for PiPER capture and playback."""
+"""Desktop UI for PiPER capture and playback."""
 
 from io import BytesIO
 from queue import Empty, Queue
@@ -10,13 +10,15 @@ from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
-from ui.device_mapping import CURRENT_PROFILE, NEW_PROFILE, SETTINGS_PATH, arm_pairs, device_profiles, load_device_settings
-from ui.piper_debug_core import OFFSETS, hex_id, load_aliases
+from ui.device_mapping import (
+    CURRENT_PROFILE, NEW_PROFILE, SETTINGS_PATH, arm_pairs, device_profiles, hex_id, load_aliases,
+    load_device_settings,
+)
+from .can_input import ArmChannel, discover_arms, socketcan_ports
 from .capture import EPISODE_ROOT, CaptureSession, camera_devices
 from .joint_curves import FOLLOWER, MASTER, JointCurves
 from .sync_episode import EpisodeStore
-from .sync_monitor import JOINT_IDS, TARGET_IDS
-from .windows_can import ArmChannel, discover_arms
+from .sync_monitor import JOINT_IDS, OFFSETS, TARGET_IDS
 
 
 ARM_LABELS = {"left": "左从臂", "right": "右从臂"}
@@ -24,6 +26,7 @@ CAMERA_LABELS = {"front": "前视", "left_wrist": "左腕", "right_wrist": "右�
 TARGET_OFFSETS = {hex_id(TARGET_IDS[0] + offset): offset for offset in OFFSETS}
 PLAY_SPEEDS = {f"{speed:g}×": speed for speed in (.25, .5, 1, 1.5, 2, 4)}
 NONE = "—"
+FEEDBACK_ONLY = "仅反馈"
 
 
 class CameraPreview:
@@ -65,7 +68,6 @@ class CaptureApp:
         self.aliases = load_aliases()
         self.session = None
         self.session_ports = set()
-        self.reported_home = None
         self.closing = False
         self.scan_queue = Queue()
         self.scanning = False
@@ -90,7 +92,6 @@ class CaptureApp:
         root.title("PiPER 数据采集")
         root.geometry("1200x780")
         root.minsize(950, 660)
-        root.option_add("*Font", "{Microsoft YaHei UI} 10")
         root.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style(root)
         style.theme_use("clam")
@@ -108,7 +109,6 @@ class CaptureApp:
         self.profile = tk.StringVar(value=CURRENT_PROFILE)
         self.speed = tk.StringVar(value="1×")
         self.state = tk.StringVar()
-        self.home_status = {side: tk.StringVar() for side in ARM_LABELS}
         self.selected_episode = tk.StringVar()
         self.position = tk.StringVar()
         self.build()
@@ -133,28 +133,24 @@ class CaptureApp:
         arms = ttk.Frame(devices)
         arms.grid(row=1, column=0, columnspan=6, sticky="ew")
         arms.columnconfigure(2, weight=1)
-        self.arm_boxes, self.target_boxes, self.home_buttons, self.arm_status_labels = {}, {}, {}, {}
+        self.arm_boxes, self.target_boxes, self.arm_status_labels = {}, {}, {}
         for row, (side, label) in enumerate((("left", "左臂"), ("right", "右臂"))):
             ttk.Label(arms, text=label, width=4).grid(row=row, column=0, sticky="w", pady=3)
             ttk.Label(arms, text="从臂").grid(row=row, column=1, sticky="w", padx=(6, 0))
             field = ttk.Combobox(arms, textvariable=self.arm_vars[side], width=20, state="readonly")
             field.grid(row=row, column=2, sticky="ew", padx=(5, 12))
             self.arm_boxes[side] = field
-            ttk.Label(arms, text="主臂 ID").grid(row=row, column=3, sticky="w")
+            ttk.Label(arms, text="主臂目标").grid(row=row, column=3, sticky="w")
             target = ttk.Combobox(arms, textvariable=self.target_vars[side], width=10, state="readonly")
             target.grid(row=row, column=4, sticky="w", padx=(5, 10))
             self.target_boxes[side] = target
             status = ttk.Label(arms, text="● 未连接", foreground="#dc2626", width=11)
             status.grid(row=row, column=5, sticky="w", padx=(0, 6))
             self.arm_status_labels[side] = status
-            button = ttk.Button(arms, text="回零", width=7, command=lambda name=side: self.home(name))
-            button.grid(row=row, column=6, sticky="w", padx=(0, 8))
-            self.home_buttons[side] = button
-            ttk.Label(arms, textvariable=self.home_status[side], width=14).grid(row=row, column=7, sticky="w")
         for name, field in self.arm_boxes.items():
             field.bind("<<ComboboxSelected>>", lambda _event, side=name: self.edit_draft(side))
         for field in self.target_boxes.values():
-            field.configure(values=(NONE, *TARGET_OFFSETS))
+            field.configure(values=(FEEDBACK_ONLY, *TARGET_OFFSETS))
             field.bind("<<ComboboxSelected>>", lambda _event: self.edit_draft())
         self.camera_boxes = self.device_row(devices, 2, CAMERA_LABELS, self.camera_vars)
         for field in self.camera_boxes.values():
@@ -229,7 +225,7 @@ class CaptureApp:
         self.profile_box.configure(values=(*self.profiles, NEW_PROFILE))
 
     def select_profile(self, _event=None):
-        if self.recording() or self.homing() or self.pending_profile is not None:
+        if self.recording() or self.pending_profile is not None:
             self.profile.set(self.active_profile or CURRENT_PROFILE)
             return
         name = self.profile.get()
@@ -242,7 +238,7 @@ class CaptureApp:
             self.assignments(settings)
         except (KeyError, OSError, ValueError) as error:
             self.errors.append(str(error))
-            self.state.set("??????")
+            self.state.set("设备配置无效")
             self.profile.set(self.active_profile or CURRENT_PROFILE)
             return
         if name == self.active_profile and settings == self.settings and not self.selection_error:
@@ -252,27 +248,28 @@ class CaptureApp:
     def assignments(self, settings):
         cameras = {name: settings[name] for name in CAMERA_LABELS if settings.get(name)}
         if any(not isinstance(serial, str) for serial in cameras.values()):
-            raise ValueError("???????")
+            raise ValueError("相机序列号必须是字符串")
         if len(set(cameras.values())) != len(cameras):
-            raise ValueError("????")
+            raise ValueError("同一台相机只能分配一个位置")
         bindings = {}
         pairs = arm_pairs(settings)
         for name, pair in pairs.items():
             feedback = pair.follower - JOINT_IDS[0]
-            target = pair.leader - TARGET_IDS[0]
-            if feedback not in OFFSETS or target not in OFFSETS:
-                raise ValueError("??? CAN ID ??")
+            target = pair.leader - TARGET_IDS[0] if pair.leader is not None else None
+            if feedback not in OFFSETS or (target is not None and target not in OFFSETS):
+                raise ValueError("机械臂 CAN ID 超出支持范围")
             bindings[name] = (pair.port, feedback, target)
         for i in (1, 2):
-            if len({(binding[0], binding[i]) for binding in bindings.values()}) != len(bindings):
-                raise ValueError("?? CAN ??? ID ??")
+            ids = [(binding[0], binding[i]) for binding in bindings.values() if binding[i] is not None]
+            if len(set(ids)) != len(ids):
+                raise ValueError("同一 CAN 接口上的机械臂 ID 重复")
         return cameras, bindings
 
     def queue_configuration(self, name, settings, *, discover=False):
         self.pending_profile = (name, settings, discover)
         self.selection_error = ""
         self.return_live()
-        self.state.set("????")
+        self.state.set("正在切换设备配置")
         if self.session:
             self.session.disconnect()
         self.refresh_controls()
@@ -296,16 +293,13 @@ class CaptureApp:
         self.saved_id = None
         self.discarded_id = None
         self.reported_record_error = None
-        self.reported_home = None
-        for status in self.home_status.values():
-            status.set("")
         cameras, bindings = self.assignments(settings)
         if cameras or bindings:
             self.session = CaptureSession(self.store, cameras, bindings)
             self.session_ports = {binding[0] for binding in bindings.values()}
-            self.state.set("????")
+            self.state.set("等待设备数据")
         else:
-            self.state.set("?????")
+            self.state.set("请选择设备")
 
     def refresh_edit_choices(self):
         if self.active_profile == NEW_PROFILE and self.pending_profile is None:
@@ -349,8 +343,9 @@ class CaptureApp:
         arms = self.available_arms.copy() if self.active_profile == NEW_PROFILE else {}
         cameras = set(self.available_cameras) if self.active_profile == NEW_PROFILE else set()
         pairs = arm_pairs(self.settings)
+        ports = socketcan_ports()
         for pair in pairs.values():
-            arm = ArmChannel(None, pair.port, pair.follower, pair.follower - JOINT_IDS[0])
+            arm = ArmChannel(pair.port, pair.follower, ports.get(pair.port))
             arms.setdefault(arm.key, arm)
         for name in CAMERA_LABELS:
             serial = self.settings.get(name)
@@ -370,7 +365,8 @@ class CaptureApp:
             if reset:
                 pair = pairs.get(name)
                 self.arm_vars[name].set(labels[f"{pair.port}:{pair.follower:X}"] if pair else NONE)
-                self.target_vars[name].set(hex_id(pair.leader) if pair else NONE)
+                target = NONE if pair is None else (FEEDBACK_ONLY if pair.leader is None else hex_id(pair.leader))
+                self.target_vars[name].set(target)
         for name, field in self.camera_boxes.items():
             field.configure(values=(NONE, *sorted(cameras)))
             if reset:
@@ -378,11 +374,10 @@ class CaptureApp:
 
     def arm_label(self, arm):
         alias = self.aliases.get(arm.arm_id)
-        return " ? ".join(part for part in (hex_id(arm.arm_id), alias, arm.port) if part)
+        return " · ".join(part for part in (hex_id(arm.arm_id), alias, arm.interface or arm.port) if part)
 
     def edit_draft(self, changed_arm=None):
-        if (self.active_profile != NEW_PROFILE or self.pending_profile is not None
-                or self.recording() or self.homing()):
+        if self.active_profile != NEW_PROFILE or self.pending_profile is not None or self.recording():
             return
         settings = {name: var.get() for name, var in self.camera_vars.items() if var.get() != NONE}
         for name, var in self.arm_vars.items():
@@ -391,11 +386,12 @@ class CaptureApp:
                 self.target_vars[name].set(NONE)
                 continue
             target = self.target_vars[name].get()
-            if name == changed_arm or target not in TARGET_OFFSETS:
-                target = hex_id(TARGET_IDS[0] + arm.offset)
+            if name == changed_arm:
+                target = FEEDBACK_ONLY
                 self.target_vars[name].set(target)
             settings[name] = arm.key
-            settings[f"{name}_target"] = target
+            if target in TARGET_OFFSETS:
+                settings[f"{name}_target"] = target
         try:
             self.assignments(settings)
         except ValueError as error:
@@ -440,12 +436,16 @@ class CaptureApp:
                 details = "未连接"
             elif source and (source["age_ms"] is None or source["age_ms"] >= 800):
                 details = f"{details}\n无反馈".strip()
+            elif source:
+                details = f"{details}\n关节 {source['rate']:g} Hz\n夹爪 {source['gripper_rate']:g} Hz".strip()
+            if ids and len(ids) == 1:
+                label = ARM_LABELS[arm]
             self.pair_labels[arm].set(f"{label}\n{details}" if details else label)
         self.curves.show(history, sample.get("time", 0))
 
     def start_recording(self):
         if (self.session and not self.session.stop.is_set() and self.replay is None
-                and self.pending_profile is None and not self.selection_error and not self.homing()):
+                and self.pending_profile is None and not self.selection_error):
             try:
                 self.session.monitor.start_episode()
             except (OSError, RuntimeError) as error:
@@ -478,7 +478,7 @@ class CaptureApp:
             self.selected_episode.set(next(iter(self.episodes), ""))
 
     def select_episode(self, _event=None):
-        if self.recording() or self.homing():
+        if self.recording():
             return
         self.pause()
         self.stop_seek_repeat()
@@ -634,53 +634,16 @@ class CaptureApp:
         writer = self.session.monitor.writer if self.session else None
         return writer is not None and not writer.done.is_set()
 
-    def homing(self):
-        request = self.session.home_request if self.session else None
-        return request is not None and not request.done.is_set()
-
-    def ready_to_home(self, side, snapshot):
-        source = snapshot["sources"].get(side, {}) if snapshot else {}
-        return (self.session and not self.session.stop.is_set() and side in self.session.arm_bindings
-                and self.replay is None and self.pending_profile is None and not self.selection_error
-                and not self.recording() and not self.closing and not source.get("error")
-                and source.get("age_ms") is not None and source["age_ms"] < 300 and source["rate"] > 0)
-
     @staticmethod
-    def arm_connection(source, *, active=True, controlling=False):
+    def arm_connection(source, *, active=True):
         if not active or not source:
             return "● 未连接", "#dc2626"
-        if controlling:
-            # Homing temporarily takes over the CAN reader; its live stream pauses.
-            return "● 控制中", "#2563eb"
         if source.get("error"):
             return "● 连接异常", "#dc2626"
         age = source.get("age_ms")
         if age is not None and age < 800 and source.get("rate", 0) > 0:
             return "● 已连接", "#15803d"
         return "● 未连接", "#dc2626"
-
-    def home(self, side):
-        session = self.session
-        if not session:
-            return
-        if self.homing():
-            if session.home_request.side == side:
-                session.home_request.cancel.set()
-            return
-        if not self.ready_to_home(side, session.monitor.snapshot()):
-            return
-        label = ARM_LABELS[side]
-        confirmed = messagebox.askyesno(
-            f"{label}回零",
-            f"请确认本路 CAN 只保留{label}，主臂已断开，运动区域已清空。",
-            icon="warning", parent=self.root,
-        )
-        if confirmed and session is self.session and self.ready_to_home(side, session.monitor.snapshot()):
-            try:
-                session.request_home(side)
-            except RuntimeError as error:
-                self.errors.append(str(error))
-            self.refresh_controls()
 
     def refresh_controls(self, snapshot=None):
         session = self.session
@@ -689,47 +652,34 @@ class CaptureApp:
             snapshot = session.monitor.snapshot()
         switching = self.pending_profile is not None or self.closing
         recording = self.recording()
-        homing = self.homing()
-        editable = self.active_profile == NEW_PROFILE and not switching and not recording and not homing
+        editable = self.active_profile == NEW_PROFILE and not switching and not recording
         for field in (*self.arm_boxes.values(), *self.camera_boxes.values(), *self.target_boxes.values()):
             field.configure(state="readonly" if editable else "disabled")
-        self.profile_box.configure(state="disabled" if switching or recording or homing else "readonly")
+        self.profile_box.configure(state="disabled" if switching or recording else "readonly")
         ready = snapshot and snapshot["record_ready"]
-        can_record = (active and ready and not recording and not homing and not switching
+        can_record = (active and ready and not recording and not switching
                       and not self.replay and not self.selection_error)
         self.record_button.configure(state="normal" if can_record else "disabled")
         rec = snapshot.get("recording") if snapshot else None
         self.stop_button.configure(state="normal" if rec and rec["active"] else "disabled")
         can_discard = (rec and not rec["discarded"] and not rec["discarding"]
-                       and self.replay is None and not switching and not homing)
+                       and self.replay is None and not switching)
         self.discard_button.configure(state="normal" if can_discard else "disabled")
-        self.episode_box.configure(state="disabled" if recording or homing or not self.episodes else "readonly")
-        self.play_button.configure(state="normal" if self.episodes and not recording and not homing else "disabled",
+        self.episode_box.configure(state="disabled" if recording or not self.episodes else "readonly")
+        self.play_button.configure(state="normal" if self.episodes and not recording else "disabled",
                                    text="暂停" if self.playing else "播放")
         self.seek.configure(state="normal" if self.replay else "disabled")
         self.speed_box.configure(state="readonly" if self.replay else "disabled")
         self.live_button.configure(state="normal" if self.replay else "disabled")
-        request = session.home_request if session else None
-        for side, button in self.home_buttons.items():
-            running = homing and request.side == side
-            allowed = not homing and self.ready_to_home(side, snapshot)
+        for side, label in self.arm_status_labels.items():
             source = snapshot["sources"].get(side, {}) if snapshot else {}
-            text, color = self.arm_connection(source, active=active, controlling=running)
-            self.arm_status_labels[side].configure(text=text, foreground=color)
-            button.configure(text="停止回零" if running else "回零",
-                             state="normal" if (running and not request.cancel.is_set()) or allowed else "disabled")
+            text, color = self.arm_connection(source, active=active)
+            label.configure(text=text, foreground=color)
 
     def tick(self):
         self.finish_scan()
         snapshot = self.session.monitor.snapshot() if self.session else None
         if snapshot:
-            request = self.session.home_request
-            if request is not None:
-                self.home_status[request.side].set(request.status)
-                if request.done.is_set() and self.reported_home is not request:
-                    self.reported_home = request
-                    if request.error:
-                        self.errors.append(f"{ARM_LABELS[request.side]} · {request.error}")
             rec = snapshot["recording"]
             if rec and rec["discarded"] and self.discarded_id != rec["id"]:
                 self.discarded_id = rec["id"]
@@ -748,6 +698,9 @@ class CaptureApp:
                 live_arms = any(value is not None for kind in ("axes", "targets")
                                 for axes in latest.get(kind, {}).values() for value in axes)
                 status = "已连接" if live_cameras or live_arms else "等待数据"
+                counts = snapshot["counts"]
+                if counts["received"]:
+                    status = f"{status} · 已配对 {counts['paired']} · 缺测 {counts['missed']}"
                 if rec:
                     if rec["discarding"]:
                         status = "删除中"

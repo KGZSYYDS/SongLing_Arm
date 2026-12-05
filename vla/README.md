@@ -25,11 +25,11 @@
 
 ## 本地复查
 
-本机已有 `D:/conda/envs/pi05/python.exe`，其 PyTorch 是 CPU 版，JAX 实测只有 CPU。无须修改已有环境。项目根目录 PowerShell：
+在 Linux 的 VLA 环境中使用 Python 3.11 和本目录的依赖。从项目根目录运行：
 
-```powershell
-& D:/conda/envs/pi05/python.exe vla/scripts/prepare_data.py --allow-placeholder
-& D:/conda/envs/pi05/python.exe vla/scripts/validate_pipeline.py --tiny-step
+```bash
+python vla/scripts/prepare_data.py --allow-placeholder
+python vla/scripts/validate_pipeline.py --tiny-step
 ```
 
 `prepare_data.py` 检查整个源数据：SQLite 完整性、连续样本序号、元数据帧数、同步与时间戳、关节/夹爪单位和有限值、所有引用 JPEG 的存在性/可解码性/分辨率、帧间断点。遇到缺帧、非法值或 >100 ms 间隔直接失败，不静默填充或删除。准备文件保留源数据相对路径和 SHA256。
@@ -46,8 +46,8 @@
 
 `pretrained/pi05_base/` 对应官方 `gs://openpi-assets/checkpoints/pi05_base`，JAX 格式，约 12.44 GB。`pretrained/paligemma_tokenizer.model` 是官方 PaliGemma tokenizer。下载入口：
 
-```powershell
-& D:/conda/envs/pi05/python.exe vla/scripts/fetch_pretrained.py
+```bash
+python vla/scripts/fetch_pretrained.py
 ```
 
 下载器支持分块断点续传，完成后按官方 MD5 或 CRC32C 验证；`download_manifest.json` 记录官方大小及校验码。`.partial` / `.chunks` 是尚未完成的下载，不能作为完整权重。云端入口会重新确认权重完整性，不允许随机初始化代替基础模型。

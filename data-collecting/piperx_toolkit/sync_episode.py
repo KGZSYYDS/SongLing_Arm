@@ -152,6 +152,7 @@ class EpisodeWriter:
 class EpisodeStore:
     def __init__(self, root: Path):
         self.root = root.resolve()
+        self.diagnostics = self.root / "diagnostics"
 
     def start(self, info: dict) -> EpisodeWriter:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -159,11 +160,13 @@ class EpisodeStore:
 
     def list(self) -> list[dict]:
         episodes = []
-        for path in sorted(self.root.glob("episode-*.sqlite3"), reverse=True):
-            if not EPISODE_ID.fullmatch(path.stem):
+        ids = {path.stem for directory in (self.root, self.diagnostics)
+               for path in directory.glob("episode-*.sqlite3")}
+        for episode_id in sorted(ids, reverse=True):
+            if not EPISODE_ID.fullmatch(episode_id):
                 continue
             try:
-                with closing(self.open_read(path.stem)) as db:
+                with closing(self.open_read(episode_id)) as db:
                     episodes.append(self.metadata(db))
             except (OSError, sqlite3.Error, ValueError):
                 continue
@@ -173,6 +176,8 @@ class EpisodeStore:
         if not EPISODE_ID.fullmatch(episode_id):
             raise FileNotFoundError("找不到该 episode")
         path = self.root / f"{episode_id}.sqlite3"
+        if not path.is_file():
+            path = self.diagnostics / path.name
         if not path.is_file():
             raise FileNotFoundError("找不到该 episode")
         return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)

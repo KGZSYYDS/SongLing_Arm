@@ -7,7 +7,7 @@
 1. [什么叫同构](#1-什么叫同构) 和 [CAN 怎么通信](#2-can-怎么通信) 解释要验证什么、为什么要看到两类报文。
 2. [官方原生主从](#3-官方原生主从) 有官方接线图、ArmRobotUA 界面和现场顺序，适合先读。
 3. [CAN 报文与 SDK 接口](#4-can-报文与-sdk-接口) 解释每个接口的方向、作用和单位。
-4. [Windows 实机验证与故障定位](#5-windows-实机验证与故障定位) 对应手头的单臂脚本和双臂验收。
+4. [Linux 实机验证与故障定位](#5-linux-实机验证与故障定位) 对应 SocketCAN 监听和双臂验收。
 5. [电脑转发与关节映射](#6-电脑转发与关节映射) 和 [同构通过后怎么采集](#7-同构通过后怎么采集) 说明 ToolKit 在什么时候用得上。
 
 ## 1. 什么叫同构
@@ -33,16 +33,15 @@
    │ CAN_H / CAN_L
 USB-CAN 适配器
    │ USB
-电脑上的 SocketCAN 或 gs_usb
+电脑上的 SocketCAN
    │ python-can
 piper_sdk 解码和封装报文
-   ├─ Windows 单臂调试脚本
    └─ data-collecting 遥操作、采集和回放
 ```
 
-- **CAN 总线**是一条让控制器收发报文的通信线路。项目单臂脚本使用 **1 Mbit/s**。设置角色和确认型号时，还要按对应手册核对线束、引脚和终端电阻配置。
+- **CAN 总线**是一条让控制器收发报文的通信线路。项目使用 **1 Mbit/s**。设置角色和确认型号时，还要按对应手册核对线束、引脚和终端电阻配置。
 - **CAN ID**标明一组数据的用途。`0x` 是十六进制前缀。六轴实际角度被分到三个 ID，每个报文携带两个有符号关节角。CAN ID 里的偏移用于分组和区分设备，关节角的零位差另行记录。
-- **USB-CAN 后端**决定程序怎样找到适配器。Linux 的 SocketCAN 常用 `can0`、`can1`。本项目 Windows 脚本使用 candleLight 兼容的 `gs_usb`，用 `--index` 选择适配器。Windows 的索引和 Linux 的接口名来自不同系统。每次换插口或重插适配器后，先用读数确认选中了哪台臂。
+- **USB-CAN 后端**决定程序怎样找到适配器。Linux 的 SocketCAN 常用 `can0`、`can1`。采集界面优先按 USB 适配器序列号识别通道。每次换插口或重插适配器后，先用读数确认选中了哪台臂。
 - **SDK 版本、固件版本和协议版本分别确认。** 工作区 SDK 版本为 `0.7.0a1`。实测当前接上的机械臂固件为 `S-V1.9-1`，项目入口使用 `C_PiperInterface_V3`。另一台臂的版本要单独查询。松灵要求固件 `1.8-8` 及以上使用 V3。
 
 [官方 SDK 中文入口](<piper_sdk/README(ZH).MD>) · [V3 接口](piper_sdk/assets/V3/INTERFACE_V3.MD) · [V3 报文变更](piper_sdk/assets/V3/CHANGELOG-V3.MD) · [松灵产品手册入口](https://global.agilex.ai/pages/agilex-robotics-document-center)
@@ -52,12 +51,12 @@ piper_sdk 解码和封装报文
 | 目录 | 建议从哪开始看 |
 | --- | --- |
 | `piper_sdk/` | `assets/` 有厂家说明和示例图。`piper_sdk/interface/` 提供 Python API。`piper_sdk/hardware_port/` 打开 CAN 通道。`piper_sdk/protocol/` 编解码，`piper_sdk/piper_msgs/` 定义报文类和 ID。阅读示例从 `piper_sdk/demo/V3/` 开始。 |
-| `data-collecting/` | 根目录的 `data_collect.py` 启动 Windows 采集与回放。`scripts/` 还保留工具包原有的遥操作和录制脚本，`piperx_toolkit/env/piper_arm.py` 调用 SDK 并做单位换算，`teleop/` 算从臂目标，`collect/` 和 `convert/` 组织训练数据，`deploy/` 调用模型执行。 |
+| `data-collecting/` | 根目录的 `data_collect.py` 启动 Linux 采集与回放。`scripts/` 提供遥操作和录制脚本，`piperx_toolkit/env/piper_arm.py` 调用 SDK 并做单位换算，`teleop/` 计算从臂目标，`collect/` 和 `convert/` 组织训练数据，`deploy/` 调用模型执行。 |
 
-当前 `songling` 环境对松灵 SDK 和 ToolKit 都使用可编辑安装，运行时直接加载工作区源码。要确认 Python 实际从哪里加载，在 `songling` 环境执行下面这条命令。
+采集入口直接加载工作区内的 SDK 和 ToolKit。可以在项目根目录用下面的命令检查实际源码位置。
 
-```powershell
-python -c "import piper_sdk, piperx_toolkit; print(piper_sdk.__file__); print(piperx_toolkit.__file__)"
+```bash
+PYTHONPATH=piper_sdk:data-collecting .venv/bin/python -c "import piper_sdk, piperx_toolkit; print(piper_sdk.__file__); print(piperx_toolkit.__file__)"
 ```
 
 ## 3. 官方原生主从
@@ -112,7 +111,7 @@ python -c "import piper_sdk, piperx_toolkit; print(piper_sdk.__file__); print(pi
 
 在原生主臂模式，`GetArmJointMsgs()` 读不到主臂普通关节反馈是预期现象。此时 `GetArmJointCtrl()` 给出主臂发往从臂的目标。要回答「从臂到底动到了哪里」，要看 `GetArmJointMsgs()` 和 `GetArmGripperMsgs()` 的从臂反馈。在共享总线上，上面两组 ID 可以同时出现。两台都用 `0xFC` 且反馈 ID 相同的时候，如果又接在同一条总线上，电脑无法单凭这些 ID 判断反馈来自哪台，应使用分开的 CAN 通道或正确配置地址方案。
 
-SDK 的关节对象会把三帧合并成六轴，任一分组更新都能刷新这个对象的时间戳。**六个字段都有数值，或者整组时间戳在变，仍需检查三个分组是否都持续到达。** 起步验证看每个 ID 的最近接收时间，采集时还要记录接收时间和掉帧。Windows 单臂脚本的 `last_seen` 就是按 ID 记录的。它允许读取的本地规则是三组反馈都须在最近 0.5 秒内到达。闭环跟随的超时条件应按实际控制周期另外确定。
+SDK 的关节对象会把三帧合并成六轴，任一分组更新都能刷新这个对象的时间戳。**六个字段都有数值，或者整组时间戳在变，仍需检查三个分组是否都持续到达。** 本项目采集时使用每帧 SocketCAN 接收时间，三个关节分组到齐后再生成六轴记录。闭环跟随的超时条件应按实际控制周期另行确定。
 
 [官方 V3 CAN ID 定义](piper_sdk/piper_sdk/piper_msgs/msg_v3/can_id.py) · [官方 V3 主臂目标读取示例](piper_sdk/piper_sdk/demo/V3/piper_read_joint_ctrl.py) · [官方 V3 从臂反馈读取示例](piper_sdk/piper_sdk/demo/V3/piper_read_joint_state.py)
 
@@ -139,25 +138,20 @@ SDK 的关节对象会把三帧合并成六轴，任一分组更新都能刷新�
 
 [松灵主从与切回位置速度模式说明](piper_sdk/assets/double_piper.MD) · [V3 运动模式](piper_sdk/assets/V3/INTERFACE_V3.MD)
 
-## 5. Windows 实机验证与故障定位
+## 5. Linux 实机验证与故障定位
 
 ### A. 分别验证两台臂
 
 1. 记录两台铭牌型号、固件、夹爪或示教器型号、适配器编号和底座安装方向。把底座固定好，清空运动区域，确认现场可用的急停方式。
-2. 一次接一台臂。使用 Python 时关闭占用同一个适配器的 ArmRobotUA。从项目根目录先跑 V3 只读检测。
+2. 一次接一台臂。用 `ip -brief link show type can` 确认接口名，按实际接线替换下例的 `can0` 并启用接口。已启用的接口可以直接监听。
 
-   ```powershell
-   conda activate songling
-   python .\windows-can-test\songling_control.py
+   ```bash
+   sudo ip link set dev can0 up type can bitrate 1000000
+   candump can0
    ```
 
-3. 查固件或点动时，在适用的命令末尾加 `--control`。脚本启动仍只接收。用 `status` 检查三组关节帧，用 `firmware` 发固件查询，得到的是机械臂固件版本。
-4. 先确认从臂处在可动且远离限位的姿态。用 `enable` 时脚本读取当前六轴角并将其设为起始目标，然后使能。只有六轴均报告使能后才做点动。`jog 6 0.5` 和 `jog 6 -0.5` 的含义分别是从**各次当前反馈**向正、反方向走半度。其他轴同理，工具使用 5% 并限制单步最多 1°。遇到错误先停并查反馈。
-5. 用 ArmRobotUA 的「关节设置」查看设备限位，在「夹爪控制」确认开合与反馈。先退出占用同一适配器的 Python。记录两台臂在相同机械参考位的反馈，按第 1 节核对。保留厂家零位，确实需要重新标定时走对应型号流程。
-
-Windows 脚本用 `CreateCanBus(..., bustype="gs_usb")` 打开 CAN，再调用 `ParseCANFrame()` 解码。SDK 的 `ConnectPort()` 默认还会走初始化查询，官方用 `can0` 的演示一般针对 Linux SocketCAN。阅读示例时可以对照真实的 Windows 入口。
-
-[本项目 Windows 单臂脚本](windows-can-test/songling_control.py) · [SDK 的连接与初始化实现](piper_sdk/piper_sdk/interface/piper_interface_v2.py)
+3. 从臂反馈偏移为 `0x00` 时，看 `0x2A5–0x2A8`。偏移为 `0x10` 时，看 `0x2B5–0x2B8`。前 3 帧分别记录两轴，最后一帧记录夹爪。
+4. 运行 `.venv/bin/python data_collect.py`，从设备下拉框选择对应从臂，再看关节和夹爪频率。可以记录两台臂在相同机械参考位的读数，按第 1 节核对方向和偏差。
 
 ### B. 按第 3 节配置后做原生联动
 
@@ -166,7 +160,7 @@ Windows 脚本用 `CreateCanBus(..., bustype="gs_usb")` 打开 CAN，再调用 `
 3. 空载走一遍抓取动线「接近 → 闭爪 → 抬起 → 移动 → 张爪 → 退出」。覆盖之后要采集的工作区，检查线缆、底座和桌面间隙。动作能够重复、无跳动、反向、干涉和限位报警，再开始少量试录。
 4. 能读到目标和实际反馈时，把同一时刻的六轴误差记成 `目标角 − 实际角`。分开记录静止偏差、移动期间最大偏差和可见延迟。夹爪用毫米或统一的归一化行程单独记录。验收阈值根据目标物尺寸、抓取余量和实测重复性确定。
 
-**本项目当前的观测入口。** 单臂脚本的 `Received CAN IDs` 能列出收到的帧及数量。读标准 PiPER 共享总线上的原生联动时，可以先用它确认 `0x155–0x157` 和 `0x2A5–0x2A7` 两组 ID 都出现。现有命令行只打印从臂的实际关节角。要同时看主臂目标，可以在现有接收循环之后，通过同一个 SDK 实例读取下面这些对象。手动检查三组帧已经到齐且持续更新后再打印，三组目标和三组反馈分别查时间。该示例只演示如何从接收缓存取值。
+**观测主从。** 用 `candump` 核对目标和反馈各自的三组关节 ID。采集界面可选择主臂目标 ID，将目标曲线与从臂反馈叠加。下面的 SDK 示例演示如何从已接收并解析的缓存取值。
 
 ```python
 def joint_degrees(joint_data):
@@ -181,7 +175,7 @@ print("从臂反馈（度）", follower_actual_deg)
 
 | 现象 | 先检查什么 |
 | --- | --- |
-| USB-CAN 已识别，收不到 CAN 帧 | 单台是否上电，适配器索引、H/L 接线、终端配置是否正确，同一个 USB 适配器是否已被另一程序占用。 |
+| USB-CAN 已识别，收不到 CAN 帧 | 检查接口是否已上线、机械臂是否上电，以及适配器对应关系、H/L 接线和终端电阻。 |
 | 主臂有 `0x155–0x157`，脚本说没有完整反馈 | 已处于原生主臂角色。读控制目标用 `GetArmJointCtrl()`。单独读取本体实际状态时，按手册切回输出角色。 |
 | 三组关节反馈只出现一两组 | 观察三个 ID 的接收间隔，检查布线、接收过滤和反馈 ID 偏移。确认都更新再使用六轴值。 |
 | 主臂在发目标，从臂不动 | 看从臂 `0x2A1`、实际使能反馈和限位状态。检查联动角色、目标 ID 与接线拓扑是否匹配。 |
@@ -225,13 +219,13 @@ b = 从臂参考角 − s × 主臂参考角
 
 1. `teleop_single_arm.py` 的 `make_pair()` 组装两台设备配置，`run()` 做初始误差检查和循环。默认不带 `--execute` 时不会发送运动目标。**该脚本默认仍会发送运动角色配置**，因为 `--set-motion-output-role` 默认为真。读数前要理解 `--no-set-motion-output-role` 的作用。
 2. `leader_follower.py` 的 `JointMapping.apply()` 做符号和偏移，`limit_joint_step()` 对前六轴按从臂当前反馈限制单步变化，`lowpass()` 平滑。`max_err` 是前六轴中「映射目标与从臂反馈」的最大绝对差，单位弧度，夹爪要单独看。
-3. `piper_arm.py` 的 `read_state()` 从 SDK 缓存提取数据，`send_joint_target()` 把弧度还原成 SDK 的整数发送。当前实机后端用 `C_PiperInterface_V3`，走 Linux SocketCAN。Windows 实机单臂调试用 `songling_control.py` 的 `gs_usb` 后端。
+3. `piper_arm.py` 的 `read_state()` 从 SDK 缓存提取数据，`send_joint_target()` 把弧度还原成 SDK 的整数发送。实机后端用 `C_PiperInterface_V3`，走 Linux SocketCAN。
 4. 实机联动前，还需验证两路反馈的新鲜度、从臂的机械和软件限位、夹爪首帧位置、掉线停止策略和起步姿态。当前 ToolKit 的单步限幅主要针对六轴。第七维直接使用裁剪到 `0–1` 的夹爪目标，启动误差检查也只比较六轴。SDK 软件关节限位默认开关为关闭，单步限幅只限制一次目标变化。首次验证使用接近的起点、明确的控制模式与现场限位。`--no-high-follow` 切到对应的普通位置速度设置，此时再结合 `--speed-ratio` 和单步限幅检查运动。
 
 想先理解脚本的输出，可以在已安装 ToolKit 的环境运行这个模拟示例。它使用两套模拟设备。
 
-```powershell
-python .\data-collecting\scripts\teleop_single_arm.py --leader-backend mock --follower-backend mock --max-steps 5 --print-every 1
+```bash
+.venv/bin/python data-collecting/scripts/teleop_single_arm.py --leader-backend mock --follower-backend mock --max-steps 5 --print-every 1
 ```
 
 输出中 `leader` 是主臂状态，`follower` 是从臂状态，`command` 是限步与平滑后算出的待发目标。数组前六位为弧度，第七位为夹爪值。先理解这三个量，再对照 `StepResult.target_joint_pos` 看映射之后、限步之前的目标。

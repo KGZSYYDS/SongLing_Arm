@@ -1,4 +1,4 @@
-"""Local camera and CAN assignments shared by the two desktop tools."""
+"""Local camera and CAN assignments for desktop capture."""
 
 from dataclasses import dataclass
 import json
@@ -6,16 +6,21 @@ from pathlib import Path
 
 
 SETTINGS_PATH = Path(__file__).resolve().parents[1] / ".work" / "data-collecting" / "desktop.json"
+ALIASES_PATH = SETTINGS_PATH.parents[1] / "piper-debug" / "aliases.json"
 CURRENT_PROFILE = "当前"
 NEW_PROFILE = "new"
 SIDES = {"left": "左", "right": "右"}
+
+
+def hex_id(value):
+    return f"0x{value:03X}"
 
 
 @dataclass(frozen=True)
 class ArmPair:
     port: str
     follower: int
-    leader: int
+    leader: int | None
 
 
 def load_device_settings(path=SETTINGS_PATH):
@@ -45,11 +50,17 @@ def arm_pairs(settings):
                 port, follower = key.rsplit(":", 1)
                 if not port:
                     raise ValueError("USB-CAN")
-                pairs[side] = ArmPair(port, int(follower, 16), int(settings[f"{side}_target"], 16))
+                target = settings.get(f"{side}_target")
+                pairs[side] = ArmPair(port, int(follower, 16), int(target, 16) if target is not None else None)
             except (AttributeError, KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"{SIDES[side]}主从配置格式错误") from error
     return pairs
 
 
-def fixed_arm_pairs(settings):
-    return arm_pairs(settings) if settings.get("fixed") is True else {}
+def load_aliases(path=ALIASES_PATH):
+    if not path.is_file():
+        return {}
+    aliases = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(aliases, dict) or any(not isinstance(name, str) for name in aliases.values()):
+        raise ValueError("机械臂别名格式错误")
+    return {int(arm_id, 16): name for arm_id, name in aliases.items()}

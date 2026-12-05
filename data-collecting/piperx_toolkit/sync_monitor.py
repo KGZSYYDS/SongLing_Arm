@@ -14,6 +14,7 @@ from piper_sdk.protocol.protocol_v3 import C_PiperParserV3
 
 CAMERA_NAMES = ("front", "left_wrist", "right_wrist")
 ARM_NAMES = ("left", "right")
+OFFSETS = (0x00, 0x10, 0x20)
 JOINT_IDS = (
     CanIDPiper.ARM_JOINT_FEEDBACK_12.value,
     CanIDPiper.ARM_JOINT_FEEDBACK_34.value,

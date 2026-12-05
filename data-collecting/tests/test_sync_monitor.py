@@ -134,6 +134,15 @@ class EpisodeTests(unittest.TestCase):
         self.assertFalse(writer.pending_path.exists())
         self.assertFalse(writer.submit(self.make_match(9)))
 
+    def test_replays_diagnostics_from_separate_directory(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            saved = self.save_one(EpisodeStore(root / "diagnostics"))
+            store = EpisodeStore(root)
+            self.assertFalse(list(root.glob("episode-*.sqlite3")))
+            self.assertEqual([item["id"] for item in store.list()], [saved.id])
+            self.assertEqual(store.read_frame(saved.id, 0)["sample"]["front_number"], 1)
+
     def test_discard_stops_pending_writes_and_keeps_previous_episodes(self):
         with TemporaryDirectory() as temp:
             store = EpisodeStore(Path(temp))
