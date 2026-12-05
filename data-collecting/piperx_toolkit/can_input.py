@@ -49,14 +49,22 @@ def can_frames(port, stop, connected, *, interrupt=None):
     if channel not in ports.values():
         raise RuntimeError(f"SocketCAN · {port} 已断开")
     device = Path("/sys/class/net") / channel / "ifindex"
-    index = device.read_text().strip() if device.is_file() else None
+    try:
+        index = device.read_text().strip() if device.is_file() else None
+    except OSError:
+        raise RuntimeError(f"SocketCAN · {channel} 已断开") from None
 
     def receive(bus):
         while not stop.is_set() and (interrupt is None or not interrupt()):
             message = bus.recv(timeout=0.1)
             if message is None:
-                if index is not None and device.read_text().strip() != index:
-                    raise RuntimeError(f"SocketCAN · {channel} 已重新枚举")
+                if index is not None:
+                    try:
+                        current_index = device.read_text().strip()
+                    except OSError:
+                        raise RuntimeError(f"SocketCAN · {channel} 已断开") from None
+                    if current_index != index:
+                        raise RuntimeError(f"SocketCAN · {channel} 已重新枚举")
             elif (message.is_rx and not message.is_error_frame
                   and not message.is_remote_frame and not message.is_extended_id):
                 yield message.arbitration_id, bytes(message.data), message.timestamp

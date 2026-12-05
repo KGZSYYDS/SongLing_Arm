@@ -2,7 +2,7 @@
 
 本目录从 `C:/Users/yukang/Desktop/科研/pi0.5` 提取 openpi 训练代码与必要依赖源码，保留 JAX/Flax π0.5、官方训练循环、优化器、checkpoint、输入变换和基础模型。没有复制采集程序、机械臂驱动、研究资料、ACT 权重或其他数据集。`SOURCE_MANIFEST.json` 记录来源与原始文件哈希；本项目修改集中于 SQLite 数据入口、Piper 配置、本地 tokenizer 和 Windows 路径兼容。
 
-只注册 `pi05_piper_full`。默认完整 Gemma 2B + action expert 300M + SigLIP、32 维动作、50 帧动作块、200 文本 token；`freeze_filter=nnx.Nothing`，训练全部参数，不使用 LoRA。默认 batch=1、30000 步只是可启动参数，正式训练按云平台资源和数据量调整。
+注册 `pi05_piper_full`（全参数）和 `pi05_piper_lora`（LoRA）两个配置。两者共用完整 Gemma 2B + action expert 300M + SigLIP 结构、32 维动作、50 帧动作块、200 文本 token：`pi05_piper_full` 使用 `freeze_filter=nnx.Nothing` 训练全部参数（适合 80 GB 级 GPU 或多卡 FSDP）；`pi05_piper_lora` 启用 `gemma_2b_lora` / `gemma_300m_lora` 冻结基座并关闭 EMA（适合 24 GB 级 GPU，如 RTX 4090）。默认 batch=1、30000 步只是可启动参数，正式训练按云平台资源和数据量调整。
 
 ## 当前数据及动作定义
 
@@ -21,7 +21,7 @@
 
 图像按 front / left_wrist / right_wrist 映射到 base_0_rgb / left_wrist_0_rgb / right_wrist_0_rgb；JPEG 经 BGR→RGB、CHW→上游 HWC、等比例缩放补边到 224×224。按本数据集的分位数归一化后使用官方 π0.5 离散状态 tokenizer，再将状态/动作补零到 32 维。动作块末尾重复本 episode 最后一个动作，绝不跨 episode。
 
-按用户确认，这两个 episode 没有实际任务内容，仅检查数据格式；统一使用通用指令 `Perform the demonstrated motion.`，并在准备清单与报告中标记 `smoke_only=true`。不再要求补充任务描述。后续正式任务数据应在 `configs/tasks.json` 使用对应真实指令；入口仍会拒绝未填写指令的新增 episode。
+按用户确认，这两个 episode 没有实际任务内容，仅检查数据格式；统一使用通用指令 `Perform the demonstrated motion.`，并在准备清单与报告中标记 `smoke_only=true`。不再要求补充任务描述。后续正式任务数据应在 `configs/tasks.json` 填写对应真实指令（同任务批量采集时可在 `tasks.json` 中写 `"_default"` 字段，或在命令行传 `--default-task "..."`）；入口仍会拒绝既无单条指令也无默认指令的新增 episode。
 
 ## 本地复查
 
@@ -70,7 +70,11 @@ bash vla/scripts/train_cloud.sh --exp-name piper_smoke_gpu --num-train-steps 2 -
 
 ```bash
 bash vla/scripts/train_cloud.sh --exp-name piper_full_run1 --num-train-steps 30000 --batch-size 1
+# 24 GB 级 GPU 可改用 LoRA 配置：
+bash vla/scripts/train_cloud.sh pi05_piper_lora --exp-name piper_lora_run1 --num-train-steps 30000 --batch-size 1
 ```
+
+> **后续真机部署注意（待训练完成后补齐）**：本目录仅包含训练与 `openpi-client`，尚未提供 `serve_policy.py` 推理服务端；此外本目录训练时夹爪采用物理宽度米（`0` 闭合、`~0.062 m` 张开），而 `data-collecting/piperx_toolkit/env/piper_arm.py` 控制端目前采用归一化 `[0, 1]`（`0` 全开、`1` 全闭），真机闭环部署前需补齐服务端并显式对齐夹爪单位与方向。
 
 已有实验可用相同命令加 `--resume` 恢复；不同实验使用不同 `--exp-name`，不默认覆盖 checkpoint。训练先重新准备数据、核验权重、重新计算 Piper 统计，随后调用原训练循环。`PIPER_DATASET` 环境变量可切换准备目录。后续新增 episode 或改变标签定义时需重新准备数据；统计会自动重算。真实任务训练需要更多演示与独立验证集，这两段目前仅用于链路检查。
 

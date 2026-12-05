@@ -58,7 +58,7 @@ class JointCurves(tk.Canvas):
             unit = " mm" if units[index] == "mm" else "°"
             label = f"{value:.2f}{unit}" if value is not None else "—"
             label_x, anchor = (left, "nw") if index == 0 else (right, "ne")
-            self.create_text(label_x, y + 22, text=label, anchor=anchor, fill=color, font=("Segoe UI", 8))
+            self.create_text(label_x, y + 22, text=label, anchor=anchor, fill=color, font=("TkDefaultFont", 8))
             bounds = values[index] if split else values[0] + values[1]
             if bounds:
                 upper = (top + bottom) / 2 if split and index == 1 else top

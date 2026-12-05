@@ -12,12 +12,23 @@ import cv2
 import numpy as np
 from openpi.training.piper_sqlite import CAMERAS, connect, vector
 
-def prepare(source, output, tasks, allow_placeholder=False):
+def _sha256(path: Path) -> str:
+    with path.open('rb') as f:
+        if hasattr(hashlib, 'file_digest'):
+            return hashlib.file_digest(f, 'sha256').hexdigest()
+        h = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+        return h.hexdigest()
+
+
+def prepare(source, output, tasks, allow_placeholder=False, default_task='', report_path=None):
     output.mkdir(parents=True, exist_ok=True)
     episodes, reports = [], []
+    fallback_task = default_task.strip() or str(tasks.get('_default', '')).strip()
     for path in sorted(source.glob('episode-*.sqlite3')):
-        task = tasks.get(path.stem, '')
-        placeholder = not bool(task.strip())
+        task = str(tasks.get(path.stem, '')).strip() or fallback_task
+        placeholder = not bool(task)
         if placeholder and not allow_placeholder:
             raise ValueError(f'Missing task description: {path.stem}')
         if placeholder:
@@ -76,10 +87,8 @@ def prepare(source, output, tasks, allow_placeholder=False):
         name = path.stem + '.npz'
         np.savez_compressed(output / name, state=states[:-1], action=states[1:],
                             timestamp=stamps[:-1], image_seq=np.asarray(sequences[:-1], np.int64))
-        with path.open('rb') as f:
-            digest = hashlib.file_digest(f, 'sha256').hexdigest()
-        with (output/name).open('rb') as f:
-            arrays_digest = hashlib.file_digest(f, 'sha256').hexdigest()
+        digest = _sha256(path)
+        arrays_digest = _sha256(output/name)
         episodes.append({'id':path.stem, 'source':os.path.relpath(path, output).replace('\\','/'),
                          'sha256':digest, 'arrays':name, 'arrays_sha256':arrays_digest,
                          'task':task, 'placeholder_task':placeholder})
@@ -98,14 +107,20 @@ def prepare(source, output, tasks, allow_placeholder=False):
     report = {'status':'passed', 'action_source':'future_feedback (not recorded command)',
               'smoke_only':manifest['smoke_only'],
               'episodes':reports, 'placeholder_tasks':any(x['placeholder_task'] for x in episodes)}
-    (ROOT/'reports/data_validation.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+    target_report = Path(report_path) if report_path is not None else (ROOT/'reports/data_validation.json')
+    target_report.parent.mkdir(parents=True, exist_ok=True)
+    target_report.write_text(json.dumps(report,indent=2),encoding='utf-8')
     print(json.dumps(report,indent=2))
 
 if __name__ == '__main__':
     p=argparse.ArgumentParser()
     p.add_argument('--source',type=Path,default=ROOT.parent/'data')
-    p.add_argument('--output',type=Path,default=ROOT/'data/piper_smoke')
+    p.add_argument('--output',type=Path,default=Path(os.environ.get('PIPER_DATASET', str(ROOT/'data/piper_smoke'))))
     p.add_argument('--tasks',type=Path,default=ROOT/'configs/tasks.json')
+    p.add_argument('--default-task',type=str,default='')
     p.add_argument('--allow-placeholder',action='store_true')
     a=p.parse_args()
-    prepare(a.source.resolve(),a.output.resolve(),json.loads(a.tasks.read_text(encoding='utf-8-sig')),a.allow_placeholder)
+    tasks = json.loads(a.tasks.read_text(encoding='utf-8-sig')) if a.tasks.is_file() else {}
+    if not isinstance(tasks, dict):
+        raise ValueError(f'Invalid tasks mapping: {a.tasks}')
+    prepare(a.source.resolve(),a.output.resolve(),tasks,a.allow_placeholder,default_task=a.default_task)

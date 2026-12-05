@@ -18,7 +18,12 @@ def compute(ds,destination):
     normalize.save(destination,{'state':states.get_statistics(),'actions':actions.get_statistics()})
 
 if __name__=='__main__':
+    import argparse
     from openpi.training import config
+    from openpi.training.piper_config import PIPER_CONFIG_NAMES
     from openpi.training.piper_sqlite import PiperDataset
-    cfg=config.get_config('pi05_piper_full')
-    compute(PiperDataset(cfg.data.repo_id.removeprefix('piper_sqlite:'),50),cfg.assets_dirs/'piper')
+    p=argparse.ArgumentParser()
+    p.add_argument('--config',default='pi05_piper_full',choices=PIPER_CONFIG_NAMES)
+    a=p.parse_args()
+    cfg=config.get_config(a.config)
+    compute(PiperDataset(cfg.data.repo_id.removeprefix('piper_sqlite:'),cfg.model.action_horizon),cfg.assets_dirs/'piper')

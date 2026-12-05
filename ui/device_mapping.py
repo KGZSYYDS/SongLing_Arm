@@ -32,6 +32,20 @@ def load_device_settings(path=SETTINGS_PATH):
     return settings
 
 
+def save_device_settings(settings, path=SETTINGS_PATH):
+    if path is None:
+        raise ValueError("未指定设备配置文件路径")
+    if not isinstance(settings, dict):
+        raise ValueError("本机设备配置格式错误")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp")
+    content = json.dumps(settings, ensure_ascii=False, indent=2) + "\n"
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(target)
+    return target
+
+
 def device_profiles(path):
     if path is None:
         return {}

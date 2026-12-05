@@ -12,7 +12,7 @@ from PIL import Image, ImageTk
 
 from ui.device_mapping import (
     CURRENT_PROFILE, NEW_PROFILE, SETTINGS_PATH, arm_pairs, device_profiles, hex_id, load_aliases,
-    load_device_settings,
+    load_device_settings, save_device_settings,
 )
 from .can_input import ArmChannel, discover_arms, socketcan_ports
 from .capture import EPISODE_ROOT, CaptureSession, camera_devices
@@ -49,7 +49,7 @@ class CameraPreview:
             self.photo = None
         else:
             with Image.open(BytesIO(jpeg)) as source:
-                source.thumbnail(size, Image.Resampling.LANCZOS)
+                source.thumbnail(size, Image.Resampling.BILINEAR)
                 self.photo = ImageTk.PhotoImage(source)
         self.picture.configure(image=self.photo or "", text="" if self.photo else NONE)
         self.rendered = (jpeg, size)
@@ -130,6 +130,8 @@ class CaptureApp:
                                         state="readonly", postcommand=self.refresh_profiles)
         self.profile_box.pack(side="left", padx=6)
         self.profile_box.bind("<<ComboboxSelected>>", self.select_profile)
+        self.save_profile_button = ttk.Button(profile_row, text="保存配置", command=self.save_current_settings)
+        self.save_profile_button.pack(side="left", padx=(2, 0))
         arms = ttk.Frame(devices)
         arms.grid(row=1, column=0, columnspan=6, sticky="ew")
         arms.columnconfigure(2, weight=1)
@@ -193,7 +195,8 @@ class CaptureApp:
 
         playback = ttk.Frame(body)
         playback.pack(fill="x")
-        ttk.Label(playback, text="回放").pack(side="left")
+        self.replay_label = ttk.Label(playback, text="回放")
+        self.replay_label.pack(side="left")
         self.episode_box = ttk.Combobox(playback, textvariable=self.selected_episode, width=30, state="readonly")
         self.episode_box.pack(side="left", padx=6)
         self.episode_box.bind("<<ComboboxSelected>>", self.select_episode)
@@ -223,6 +226,27 @@ class CaptureApp:
     def refresh_profiles(self):
         self.profiles = device_profiles(self.settings_path)
         self.profile_box.configure(values=(*self.profiles, NEW_PROFILE))
+
+    def save_current_settings(self):
+        if (self.active_profile != NEW_PROFILE or self.pending_profile is not None
+                or self.recording() or self.selection_error or self.settings_path is None):
+            return
+        if not self.settings:
+            self.state.set("请先选择设备再保存配置")
+            return
+        try:
+            self.assignments(self.settings)
+            save_device_settings(self.settings, self.settings_path)
+        except (OSError, ValueError) as error:
+            self.errors.append(str(error))
+            self.state.set("保存配置失败")
+            return
+        self.active_profile = CURRENT_PROFILE
+        self.draft = None
+        self.refresh_profiles()
+        self.profile.set(CURRENT_PROFILE)
+        self.state.set("已保存本机设备配置")
+        self.refresh_controls()
 
     def select_profile(self, _event=None):
         if self.recording() or self.pending_profile is not None:
@@ -474,6 +498,7 @@ class CaptureApp:
             if item["id"] == selected_id:
                 self.selected_episode.set(label)
         self.episode_box.configure(values=tuple(self.episodes))
+        self.replay_label.configure(text=f"回放（{len(self.episodes)} 条）" if self.episodes else "回放")
         if self.selected_episode.get() not in self.episodes:
             self.selected_episode.set(next(iter(self.episodes), ""))
 
@@ -656,6 +681,9 @@ class CaptureApp:
         for field in (*self.arm_boxes.values(), *self.camera_boxes.values(), *self.target_boxes.values()):
             field.configure(state="readonly" if editable else "disabled")
         self.profile_box.configure(state="disabled" if switching or recording else "readonly")
+        can_save_profile = (editable and self.settings_path is not None and bool(self.settings)
+                            and not self.selection_error)
+        self.save_profile_button.configure(state="normal" if can_save_profile else "disabled")
         ready = snapshot and snapshot["record_ready"]
         can_record = (active and ready and not recording and not switching
                       and not self.replay and not self.selection_error)

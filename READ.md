@@ -244,4 +244,4 @@ b = 从臂参考角 − s × 主臂参考角
 
 现有 ToolKit 的单臂主从采集脚本已经把从臂状态写入 `joint_pos`，把准备下发的 `command_joint_pos` 写入 `action`。它的 RealSense 相机后端目前采集的是 RGB。项目里的 D435 预览可以同时显示两路流，深度窗口显示的是着色后的画面，原始深度保存和 RGB 对齐还要在采集阶段验证。后续录制时按项目要求使用统一时间基准或建立时钟映射，先通过短演示核对时间差、掉帧和画面位置。
 
-[单臂采集脚本](data-collecting/scripts/collect_leader_follower_single_arm.py) · [ToolKit 相机后端](data-collecting/piperx_toolkit/env/cameras.py) · [D435 预览实现](librealsense/tools/realsense-preview/preview.py)
+[单臂采集脚本](data-collecting/scripts/collect_leader_follower_single_arm.py) · [ToolKit 相机后端](data-collecting/piperx_toolkit/env/cameras.py) · [桌面同步采集入口](data_collect.py)

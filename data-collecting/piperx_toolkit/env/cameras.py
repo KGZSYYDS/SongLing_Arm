@@ -10,7 +10,7 @@ import numpy as np
 
 
 def load_realsense():
-    """Use the Windows driver already installed for the project's camera preview."""
+    """Load pyrealsense2 from the active Python environment (with optional legacy Windows fallback)."""
     packages = Path(__file__).resolve().parents[3] / "librealsense" / "tools" / "realsense-preview" / ".packages"
     if sys.platform == "win32" and packages.is_dir() and str(packages) not in sys.path:
         sys.path.insert(0, str(packages))

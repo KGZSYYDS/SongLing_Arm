@@ -8,7 +8,13 @@ uv pip install --python .venv/bin/python -r requirements-linux.txt
 .venv/bin/python data_collect.py
 ```
 
-在「配置」中选择 `new`，按序列号分配前视、左腕和右腕相机，再选择左右从臂。USB-CAN 接口的上线和反馈检查见 [Linux 实机验证与故障定位](READ.md#5-linux-实机验证与故障定位)。
+在「配置」中选择 `new`，按序列号分配前视、左腕和右腕相机，再选择左右从臂，确认无误后可直接点击「保存配置」写入 `.work/data-collecting/desktop.json`。USB-CAN 接口的上线和反馈检查见 [Linux 实机验证与故障定位](READ.md#5-linux-实机验证与故障定位)。
+
+录制完一批数据后，可在采集机环境中一键批量质检 `data/` 下所有 SQLite（校验口径与 `vla/scripts/prepare_data.py` 相同）：
+
+```bash
+.venv/bin/python data-collecting/scripts/check_episodes.py
+```
 
 录制数据保存在项目根目录的 `data/` 中，每段录制对应一个 `episode-*.sqlite3` 文件，包含相机图像、机械臂状态和时间戳；录制中的临时文件以 `.partial` 结尾。
 

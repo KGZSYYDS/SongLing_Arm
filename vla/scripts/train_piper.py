@@ -12,20 +12,29 @@ sys.path[:0]=[str(ROOT/'src'),str(ROOT/'packages/openpi-client/src')]
 os.environ.setdefault('OPENPI_DATA_HOME',str(ROOT/'.cache/openpi'))
 os.environ.setdefault('JAX_COMPILATION_CACHE_DIR',str(ROOT/'.cache/jax'))
 
+def _sha256(path: Path) -> str:
+    with path.open('rb') as f:
+        if hasattr(hashlib, 'file_digest'):
+            return hashlib.file_digest(f, 'sha256').hexdigest()
+        h = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+        return h.hexdigest()
+
+
 if __name__=='__main__':
     from openpi.training import config
+    from openpi.training.piper_config import PIPER_CONFIG_NAMES
     cfg=config.cli()
-    if cfg.name!='pi05_piper_full':
-        raise ValueError('Use pi05_piper_full for this robot')
+    if cfg.name not in PIPER_CONFIG_NAMES:
+        raise ValueError(f'Use one of {", ".join(PIPER_CONFIG_NAMES)} for this robot')
     from openpi.training.piper_sqlite import PiperDataset
     ds=PiperDataset(cfg.data.repo_id.removeprefix('piper_sqlite:'),cfg.model.action_horizon)
     if any(ep['placeholder_task'] for ep in ds.manifest['episodes']):
         raise ValueError('Fill configs/tasks.json with real instructions and rerun prepare_data.py')
     for ep in ds.manifest['episodes']:
         for name, key in [('source','sha256'),('arrays','arrays_sha256')]:
-            with (ds.root/ep[name]).open('rb') as f:
-                digest=hashlib.file_digest(f,'sha256').hexdigest()
-            if digest!=ep[key]:
+            if _sha256(ds.root/ep[name])!=ep[key]:
                 raise ValueError('Data changed after preparation: '+ep[name])
     # Prevent silently training random initialization or stale statistics.
     from fetch_pretrained import valid

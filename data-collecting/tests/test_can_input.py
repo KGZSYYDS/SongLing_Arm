@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from piperx_toolkit.can_input import can_frames, socketcan_ports
 from piperx_toolkit.desktop import CaptureApp
+from ui.device_mapping import CURRENT_PROFILE, NEW_PROFILE, load_device_settings, save_device_settings
 
 
 class LinuxCaptureTests(unittest.TestCase):
@@ -49,6 +50,58 @@ class LinuxCaptureTests(unittest.TestCase):
         })
         self.assertEqual(cameras, {'front': 'camera-serial'})
         self.assertEqual(arms, {'left': ('usb-a', 0x10, None), 'right': ('usb-b', 0, 0)})
+
+    def test_socketcan_reports_clean_disconnect_when_ifindex_disappears(self):
+        with patch('piperx_toolkit.can_input.socketcan_ports', return_value={'usb-a': 'can1'}), \
+             patch('piperx_toolkit.can_input.Path.is_file', return_value=True), \
+             patch('piperx_toolkit.can_input.Path.read_text', side_effect=['7', FileNotFoundError('gone')]), \
+             patch('can.Bus') as bus:
+            bus.return_value.__enter__.return_value.recv.return_value = None
+            with can_frames('usb-a', Event(), lambda label: None) as frames:
+                with self.assertRaisesRegex(RuntimeError, 'SocketCAN · can1 已断开'):
+                    next(frames)
+
+    def test_save_and_load_device_settings_atomic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'nested' / 'desktop.json'
+            payload = {
+                'front': '243322073498',
+                'left_wrist': '254522076192',
+                'right_wrist': '949122070379',
+                'left': 'usb-002700304648570A20303731:2A5',
+                'right': 'usb-0050003B4648570920363032:2A5',
+            }
+            saved = save_device_settings(payload, path)
+            self.assertEqual(saved, path)
+            self.assertEqual(load_device_settings(path), payload)
+            self.assertFalse(path.with_name(f'.{path.name}.tmp').exists())
+
+    def test_capture_app_save_current_settings_persists_and_switches_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'desktop.json'
+            state_values = []
+            profile_values = []
+            app = SimpleNamespace(
+                active_profile=NEW_PROFILE,
+                pending_profile=None,
+                selection_error='',
+                settings_path=path,
+                settings={'front': '243322073498', 'left': 'usb-a:2A5'},
+                draft={'front': '243322073498', 'left': 'usb-a:2A5'},
+                errors=[],
+                recording=lambda: False,
+                assignments=lambda settings: CaptureApp.assignments(None, settings),
+                refresh_profiles=lambda: None,
+                refresh_controls=lambda: None,
+                profile=SimpleNamespace(set=profile_values.append),
+                state=SimpleNamespace(set=state_values.append),
+            )
+            CaptureApp.save_current_settings(app)
+            self.assertEqual(load_device_settings(path), app.settings)
+            self.assertEqual(app.active_profile, CURRENT_PROFILE)
+            self.assertIsNone(app.draft)
+            self.assertEqual(profile_values, [CURRENT_PROFILE])
+            self.assertEqual(state_values[-1], '已保存本机设备配置')
 
 
 if __name__ == '__main__':

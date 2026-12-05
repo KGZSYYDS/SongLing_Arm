@@ -1,6 +1,6 @@
 # PiperX ToolKit
 
-本项目的 Windows 数据采集、同步预览和回放入口见[根目录 README](../README.md)。以下是工具包的 Linux 工作流。
+本项目的 Linux 桌面数据采集、同步预览和回放入口见[根目录 README](../README.md)。以下是工具包的 CLI 工作流与控制/部署模块说明。
 
 PiperX ToolKit 是一套面向 **双松灵 PiperX 机械臂** 的模仿学习工具包，覆盖：
 

@@ -1,6 +1,6 @@
 # SongLing_Arm Linux 开发交接
 
-2026-12-03 更新（北京时间）
+2026-12-06 更新（北京时间）
 
 ## 1. 项目与当前进度
 
@@ -8,11 +8,11 @@
 
 | 范围 | 当前状态 |
 | --- | --- |
-| Linux 采集 UI | 保留原桌面布局。支持三路预览、两组各 7 轴曲线、录制、保存和回放。设备区支持「仅反馈」，显示帧率和配对计数。 |
+| Linux 采集 UI | 保留原桌面布局。支持三路预览、两组各 7 轴曲线、录制、保存、删除和回放；`new` 模式支持一键「保存配置」写入本机 `.work/data-collecting/desktop.json`，设备区支持「仅反馈」，显示帧率、配对计数与已录条数。 |
 | Windows 旧工具 | 已清理独立调试台、旧测试目录、Windows CAN 后端和原界面中禁用的回零流程。当前使用 Linux 采集入口。 |
-| 软件验证 | 本次复核通过 24 项采集单测。此前已验证 Linux 桌面启动、三相机与 14 轴模拟录制及逐帧回放。 |
-| 实机验证 | 旧监看程序实测三台 D435 共用 Hub，在 640×480 RGB 下约 30 FPS；一条从臂约 200 Hz。接过两只 USB-CAN 时，仅其中一路有反馈。新桌面入口的三相机、两从臂同时配对待实机验收。 |
-| Git 交接 | 本地 `main` 基于 `50a680b`，Linux 适配和清理位于本地工作区。交接代码时用 `git status --short` 同时检查已修改和新增文件，只克隆远程对应的是基础版本。 |
+| 软件验证 | 采集模块单测与新增批量质检/配置保存/VLA 加载器单测全部通过。 |
+| 实机验证 | 已完成五链路实机验收：三台 D435 共用 USB 3.2 Hub 稳定 29.97–29.98 FPS，双路 USB-CAN 并发稳定 200.0 Hz（0 丢包）；44.7 秒实机试录（1341/1341 帧 100% 配对，三相机 `global_time`，最大同步偏差 16.85 ms，4016 张唯一 JPEG 全部解码通过）已全量质检通过并清空，当前可直接采正式抓取数据。 |
+| Git 分支 | 已在独立分支提交 Linux 适配基线及工程优化，保留 `main` 原始提交 `50a680b` 不动。 |
 
 目录旁的 `PiperX-ToolKit` 是前期监看和诊断来源。`agent_ws/robonix` 负责以后的任务调度和 Skill 调用。当前阶段先验收采集链路，再做策略微调和 Skill 接入。
 
@@ -36,7 +36,7 @@ cd "/home/mikasa/项目/科研/agent_ws/SongLing_Arm"
    ```
 
 3. 根据收到的反馈 ID 和实物接线选择左、右从臂。`0x2A5–0x2A8` 对应偏移 `0x00`，`0x2B5–0x2B8` 对应偏移 `0x10`。每组前三个 ID 是六轴关节反馈，最后一个是夹爪反馈。两对主从遥操时，采集 UI 仍以两条从臂的 14 个反馈值作为状态。若能从同一条总线读到主臂目标，可在「主臂目标」选相应 ID；只验收从臂时选「仅反馈」。
-4. 配置按本机实物核对。`can0`、`can1` 是 Linux 的接口名，重插后可能对调或恢复为 `DOWN`。有唯一 USB 序列号的适配器支持按序列号绑定。界面读取的本机配置文件是 `.work/data-collecting/desktop.json`，命名配置可放在同目录下的 `profiles/`。使用 `new` 时在当前界面选择设备，重启后需要持久配置时应准备上述本机文件。
+4. 配置按本机实物核对。`can0`、`can1` 是 Linux 的接口名，重插后可能对调或恢复为 `DOWN`。有唯一 USB 序列号的适配器支持按序列号绑定。界面读取的本机配置文件是 `.work/data-collecting/desktop.json`，命名配置可放在同目录下的 `profiles/`。在 `new` 模式选完设备后可直接点「保存配置」原子写入上述本机文件，重启自动生效。
 
 当 `candump` 一帧也没有时，先查接口是否上线、从臂通电及 CAN 端接线。有帧后再根据实际 ID 核对反馈偏移。采集界面的 SocketCAN 路径只接收数据。
 
@@ -54,21 +54,23 @@ cd "/home/mikasa/项目/科研/agent_ws/SongLing_Arm"
 
 ## 4. 训练入口和数据约定
 
-`vla/` 内已有 OpenPI 的 π₀.₅ 代码、Piper 数据读取器和训练脚本。训练使用独立的 Python 3.11 环境，依赖和权重准备见 [VLA 说明](vla/README.md)。
+`vla/` 内已有 OpenPI 的 π₀.₅ 代码、Piper 数据读取器和训练脚本（支持 `pi05_piper_full` 全参与 `pi05_piper_lora` LoRA 两种配置）。训练使用独立的 Python 3.11 环境，依赖和权重准备见 [VLA 说明](vla/README.md)。
 
-1. 先用新 UI 录一条有明确抓取任务的完整演示。检查三路画面、双臂 14 轴、连续帧及标签。给每段正式 episode 在 [`vla/configs/tasks.json`](vla/configs/tasks.json) 填真实任务描述。
+1. 录完正式抓取演示后，可先在采集机 `.venv` 运行 `.venv/bin/python data-collecting/scripts/check_episodes.py` 做整批质检；给每段正式 episode 在 [`vla/configs/tasks.json`](vla/configs/tasks.json) 填真实任务描述（同任务批量采集可使用 `"_default"` 字段或 `--default-task` 参数）。
 2. 在训练环境中从仓库根目录运行 `python vla/scripts/prepare_data.py`。它会校验 SQLite、图像可解码性、帧间隔、配对状态和机器人数据，再生成训练数组及引用源 SQLite 的清单。迁移训练数据时一起保留生成文件和原始 SQLite。
 3. 当前动作监督定义是 `action[t] = feedback[t+1]`，即下一帧的双臂绝对位置。状态及动作顺序为左臂 J1–J6、左夹爪、右臂 J1–J6、右夹爪，训练转换将关节角由度换算为弧度、夹爪宽度由毫米换算为米。若改用实测主臂目标作动作标签，需要另行验证 `targets` 的完整性、调整转换并重算归一化统计。
+4. **后续真机部署待办**：`vla/` 尚未提供 OpenPI `serve_policy.py` 推理服务端，且 `vla/` 训练侧夹爪单位为米（`0` 闭合、`~0.062 m` 张开）而 `data-collecting/piperx_toolkit/env/piper_arm.py` 控制端采用归一化 `[0, 1]`（`0` 全开、`1` 全闭），模型训完后做真机闭环时需补齐服务端并显式对齐夹爪单位与方向。
 
 ## 5. 代码入口与复测
 
 | 入口 | 用途 |
 | --- | --- |
 | [`data_collect.py`](data_collect.py) | 加载仓库内的 SDK 和采集代码，启动桌面 UI |
-| [`desktop.py`](data-collecting/piperx_toolkit/desktop.py) | 设备分配、实时展示、录制和回放 |
+| [`desktop.py`](data-collecting/piperx_toolkit/desktop.py) | 设备分配与配置保存、实时展示、录制和回放 |
 | [`can_input.py`](data-collecting/piperx_toolkit/can_input.py) | CAN 枚举、USB 序列号绑定、只读接收 |
 | [`capture.py`](data-collecting/piperx_toolkit/capture.py) 与 [`sync_monitor.py`](data-collecting/piperx_toolkit/sync_monitor.py) | 相机和 CAN 工作线程、时间戳配对 |
 | [`sync_episode.py`](data-collecting/piperx_toolkit/sync_episode.py) | SQLite 写入、保存和逐帧读取 |
+| [`check_episodes.py`](data-collecting/scripts/check_episodes.py) | 采集机 `.venv` 一键批量质检 `data/episode-*.sqlite3` |
 | [`prepare_data.py`](vla/scripts/prepare_data.py) | 训练数据校验、动作标签与数据清单 |
 
 采集单测从仓库根目录运行。
