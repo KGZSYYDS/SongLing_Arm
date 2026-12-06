@@ -9,7 +9,16 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+TOOLKIT_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = TOOLKIT_ROOT.parent
+for _path in (
+    REPO_ROOT / "vla" / "packages" / "openpi-client" / "src",
+    REPO_ROOT / "piper_sdk",
+    TOOLKIT_ROOT,
+    REPO_ROOT,
+):
+    if _path.is_dir() and str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 from piperx_toolkit import DualPiperXEnv
 from piperx_toolkit.deploy.openpi_remote import OpenPIRemotePolicy
@@ -21,6 +30,7 @@ from piperx_toolkit.deploy.policy_runner import (
     predict_with_policy,
     split_bimanual_action,
 )
+from piperx_toolkit.env.cameras import CameraConfig
 from piperx_toolkit.env.dual_piper_env import DualPiperXEnvConfig, SmoothEEFConfig
 from piperx_toolkit.utils.config import load_env_config
 from piperx_toolkit.utils.logging import setup_logging
@@ -35,9 +45,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     env = parser.add_argument_group("environment")
-    env.add_argument("--config", default="configs/dual_piperx.yaml", help="Robot/camera YAML config.")
+    env.add_argument(
+        "--config",
+        default=str(TOOLKIT_ROOT / "configs" / "dual_piperx.yaml"),
+        help="Robot/camera YAML config.",
+    )
+    env.add_argument(
+        "--desktop-config",
+        default=None,
+        help="Optional desktop collector JSON (e.g. .work/data-collecting/desktop.json) to resolve RealSense serials and USB-CAN ports automatically.",
+    )
     env.add_argument("--backend", default="sdk", choices=["sdk", "mock"])
     env.add_argument("--camera-backend", default="realsense", choices=["realsense", "mock", "opencv"])
+    env.add_argument(
+        "--gripper-unit",
+        default="norm",
+        choices=["norm", "meter"],
+        help="Gripper representation: 'norm' ([0,1], 0=open, 1=closed) or 'meter' (physical width in meters, matches vla/ pi05 training).",
+    )
     env.add_argument("--speed-ratio", type=int, default=100, help="Override arm speed_ratio from config.")
 
     openpi = parser.add_argument_group("openpi server")
@@ -113,7 +138,12 @@ def build_parser() -> argparse.ArgumentParser:
     smooth.add_argument("--max-eef-angular-delta-rad", type=float, default=0.15, help="Per-step EEF orientation limit.")
     smooth.add_argument("--max-delta-eef-linear-m", type=float, default=0.02, help="Limit policy delta EEF translation.")
     smooth.add_argument("--max-delta-eef-angular-rad", type=float, default=0.10, help="Limit policy delta EEF rotation.")
-    smooth.add_argument("--max-gripper-delta", type=float, default=0.3, help="Per-step gripper change limit.")
+    smooth.add_argument(
+        "--max-gripper-delta",
+        type=float,
+        default=None,
+        help="Per-step gripper change limit (defaults to 0.3 for norm, 0.025 m for meter).",
+    )
 
     seef = parser.add_argument_group("smooth_eef env interpolation (action-mode=smooth_eef)")
     seef.add_argument("--smooth-eef-hz", type=float, default=60.0)
@@ -134,9 +164,61 @@ def resolve_max_steps(args: argparse.Namespace) -> int | None:
     return None
 
 
-def build_env_config(args: argparse.Namespace) -> DualPiperXEnvConfig:
+def _apply_desktop_config(
+    config: DualPiperXEnvConfig,
+    desktop_config_path: str,
+    *,
+    camera_backend: str,
+    port_resolver=None,
+) -> DualPiperXEnvConfig:
+    from piperx_toolkit.can_input import socketcan_ports
+    from ui.device_mapping import arm_pairs, load_device_settings
+
+    settings = load_device_settings(Path(desktop_config_path))
+    if not settings:
+        raise FileNotFoundError(f"未找到或空的本机设备配置: {desktop_config_path}")
+
+    pairs = arm_pairs(settings)
+    ports = port_resolver() if port_resolver is not None else socketcan_ports()
+    for side in ("left", "right"):
+        if side in pairs:
+            port_key = pairs[side].port
+            resolved = ports.get(port_key, port_key)
+            if config.backend == "sdk" and port_key.startswith("usb-") and resolved == port_key:
+                raise RuntimeError(
+                    f"未找到 {side} 臂 USB-CAN 适配器 {port_key}（请检查连接并确认 can 接口已 up）"
+                )
+            setattr(config, f"{side}_can", resolved)
+
+    cameras: dict[str, CameraConfig] = {}
+    for cam in ("front", "left_wrist", "right_wrist"):
+        serial = settings.get(cam)
+        if serial:
+            base = config.cameras.get(cam)
+            cameras[cam] = CameraConfig(
+                name=cam,
+                backend=camera_backend,
+                device=str(serial) if camera_backend == "realsense" else (base.device if base else 0),
+                width=base.width if base else 640,
+                height=base.height if base else 480,
+                fps=base.fps if base else 30,
+            )
+    if cameras:
+        config.cameras = cameras
+    return config
+
+
+def build_env_config(args: argparse.Namespace, *, port_resolver=None) -> DualPiperXEnvConfig:
     config = load_env_config(args.config, backend=args.backend, camera_backend=args.camera_backend)
-    config.enable_on_connect = True
+    if args.desktop_config:
+        _apply_desktop_config(
+            config,
+            args.desktop_config,
+            camera_backend=args.camera_backend,
+            port_resolver=port_resolver,
+        )
+    config.enable_on_connect = bool(args.execute)
+    config.gripper_unit = args.gripper_unit
     if args.speed_ratio is not None:
         config.speed_ratio = args.speed_ratio
     config.smooth_eef = SmoothEEFConfig(
@@ -153,6 +235,10 @@ def build_env_config(args: argparse.Namespace) -> DualPiperXEnvConfig:
 def build_smoother(args: argparse.Namespace) -> BimanualActionSmoother | None:
     if args.no_smooth:
         return None
+    is_meter = args.gripper_unit == "meter"
+    max_gripper_delta = args.max_gripper_delta
+    if max_gripper_delta is None:
+        max_gripper_delta = 0.025 if is_meter else 0.3
     return BimanualActionSmoother(
         action_mode=args.action_mode,
         max_joint_delta_rad=args.max_joint_delta_rad,
@@ -160,7 +246,9 @@ def build_smoother(args: argparse.Namespace) -> BimanualActionSmoother | None:
         max_eef_angular_delta_rad=args.max_eef_angular_delta_rad,
         max_delta_eef_linear_m=args.max_delta_eef_linear_m,
         max_delta_eef_angular_rad=args.max_delta_eef_angular_rad,
-        max_gripper_delta=args.max_gripper_delta,
+        max_gripper_delta=max_gripper_delta,
+        gripper_min=0.0,
+        gripper_max=0.07 if is_meter else 1.0,
         lowpass_alpha=args.lowpass_alpha,
     )
 
@@ -292,6 +380,12 @@ def main() -> None:
     metadata = policy.get_server_metadata()
     if metadata:
         print(f"OpenPI server metadata: {metadata}")
+        server_unit = metadata.get("gripper_unit")
+        if server_unit in ("norm", "meter") and server_unit != args.gripper_unit:
+            raise ValueError(
+                f"夹爪单位不匹配：服务端要求 gripper_unit={server_unit!r}，当前客户端为 {args.gripper_unit!r}。"
+                f"请显式传入 --gripper-unit {server_unit}"
+            )
 
     env = DualPiperXEnv(build_env_config(args))
     max_steps = resolve_max_steps(args)

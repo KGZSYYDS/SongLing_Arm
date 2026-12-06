@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from piperx_toolkit.can_input import can_frames, socketcan_ports
-from piperx_toolkit.desktop import CaptureApp
+from piperx_toolkit.desktop import CameraPreview, CaptureApp
 from ui.device_mapping import CURRENT_PROFILE, NEW_PROFILE, load_device_settings, save_device_settings
 
 
@@ -102,6 +102,11 @@ class LinuxCaptureTests(unittest.TestCase):
             self.assertIsNone(app.draft)
             self.assertEqual(profile_values, [CURRENT_PROFILE])
             self.assertEqual(state_values[-1], '已保存本机设备配置')
+
+    def test_camera_preview_fit_size_scales_up_and_down_preserving_aspect(self):
+        self.assertEqual(CameraPreview.fit_size((640, 480), (900, 700)), (900, 675))
+        self.assertEqual(CameraPreview.fit_size((640, 480), (1000, 600)), (800, 600))
+        self.assertEqual(CameraPreview.fit_size((640, 480), (320, 300)), (320, 240))
 
 
 if __name__ == '__main__':

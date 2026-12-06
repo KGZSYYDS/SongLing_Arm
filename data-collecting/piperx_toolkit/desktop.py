@@ -32,16 +32,23 @@ FEEDBACK_ONLY = "仅反馈"
 class CameraPreview:
     def __init__(self, parent, title):
         self.frame = ttk.LabelFrame(parent, text=title, padding=5)
-        self.picture = ttk.Label(self.frame, anchor="center", text=NONE, background="#202630", foreground="white")
-        self.picture.place(x=0, y=0, relwidth=1, relheight=1)
-        self.footer = ttk.Label(self.frame, anchor="center")
+        self.footer = ttk.Label(self.frame, text="30.0 FPS", anchor="center")
+        footer_height = max(20, self.footer.winfo_reqheight() + 2)
+        self.footer.configure(text="")
         self.footer.place(relx=0, rely=1, relwidth=1, anchor="sw")
+        self.picture = ttk.Label(self.frame, anchor="center", text=NONE, background="#202630", foreground="white")
+        self.picture.place(x=0, y=0, relwidth=1, relheight=1, height=-footer_height)
         self.photo = None
         self.rendered = (None, None)
 
+    @staticmethod
+    def fit_size(source_size, box_size):
+        scale = min(box_size[0] / source_size[0], box_size[1] / source_size[1])
+        return max(1, round(source_size[0] * scale)), max(1, round(source_size[1] * scale))
+
     def show(self, frame, status):
         self.footer.configure(text=status)
-        size = (self.picture.winfo_width(), self.picture.winfo_height() - 18)
+        size = (self.picture.winfo_width(), self.picture.winfo_height())
         jpeg = frame.get("jpeg") if frame else None
         if jpeg is self.rendered[0] and size == self.rendered[1]:
             return
@@ -49,8 +56,9 @@ class CameraPreview:
             self.photo = None
         else:
             with Image.open(BytesIO(jpeg)) as source:
-                source.thumbnail(size, Image.Resampling.BILINEAR)
-                self.photo = ImageTk.PhotoImage(source)
+                target = self.fit_size(source.size, size)
+                resized = source if target == source.size else source.resize(target, Image.Resampling.BILINEAR)
+                self.photo = ImageTk.PhotoImage(resized)
         self.picture.configure(image=self.photo or "", text="" if self.photo else NONE)
         self.rendered = (jpeg, size)
 

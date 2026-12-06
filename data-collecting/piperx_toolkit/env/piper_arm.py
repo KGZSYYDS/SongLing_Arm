@@ -4,7 +4,7 @@ import dataclasses
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -37,6 +37,7 @@ class PiperArmConfig:
     mode_refresh_interval_s: float = 1.0
     gripper_open_raw: int = 70_000
     gripper_closed_raw: int = 0
+    gripper_unit: Literal["norm", "meter"] = "norm"
     gripper_effort: int = 1000
     gripper_status_code: int = 0x01
 
@@ -242,6 +243,27 @@ class PiperArm:
         if time.monotonic() - self._last_mode_refresh_t >= interval:
             self._send_motion_mode(motion_type)
 
+    def _gripper_raw_to_public(self, raw: float) -> float:
+        if self.config.gripper_unit == "meter":
+            # 与 vla/src/openpi/training/piper_sqlite.py 保持一致：µm -> m，保留原始测量值不截断
+            return float(raw) / 1_000_000.0
+        return units.gripper_raw_to_norm(
+            raw,
+            open_raw=self.config.gripper_open_raw,
+            closed_raw=self.config.gripper_closed_raw,
+        )
+
+    def _gripper_public_to_raw(self, value: float) -> int:
+        if self.config.gripper_unit == "meter":
+            low = min(self.config.gripper_closed_raw, self.config.gripper_open_raw)
+            high = max(self.config.gripper_closed_raw, self.config.gripper_open_raw)
+            return int(round(float(np.clip(float(value) * 1_000_000.0, low, high))))
+        return units.gripper_norm_to_raw(
+            float(value),
+            open_raw=self.config.gripper_open_raw,
+            closed_raw=self.config.gripper_closed_raw,
+        )
+
     def send_joint_target(self, target: np.ndarray) -> None:
         arm = self.ensure_connected()
         arr = np.asarray(target, dtype=np.float32).reshape(-1)
@@ -249,11 +271,7 @@ class PiperArm:
             raise ValueError(f"joint target must have shape (7,), got {arr.shape}")
         self._refresh_motion_mode_if_needed("joint")
         joint_raw = units.rad_to_joint_raw(arr[:6])
-        grip_raw = units.gripper_norm_to_raw(
-            float(arr[6]),
-            open_raw=self.config.gripper_open_raw,
-            closed_raw=self.config.gripper_closed_raw,
-        )
+        grip_raw = self._gripper_public_to_raw(float(arr[6]))
         arm.JointCtrl(*joint_raw)
         arm.GripperCtrl(abs(grip_raw), self.config.gripper_effort, self.config.gripper_status_code, 0x00)
 
@@ -263,11 +281,12 @@ class PiperArm:
         if arr.shape[0] != 7:
             raise ValueError(f"EEF target must have shape (7,), got {arr.shape}")
         self._refresh_motion_mode_if_needed("eef")
-        pose_raw, grip_raw = units.eef_to_raw(
+        pose_raw, _ = units.eef_to_raw(
             arr,
             open_raw=self.config.gripper_open_raw,
             closed_raw=self.config.gripper_closed_raw,
         )
+        grip_raw = self._gripper_public_to_raw(float(arr[6]))
         arm.EndPoseCtrl(*pose_raw)
         arm.GripperCtrl(abs(grip_raw), self.config.gripper_effort, self.config.gripper_status_code, 0x00)
 
@@ -286,14 +305,10 @@ class PiperArm:
 
         gripper_state = _child(gripper_msg, "gripper_state", "gripper", "gripper_msg")
         gripper_raw = _value(gripper_state, ("grippers_angle", "gripper_angle", "angle", "pos"), default=0.0)
-        gripper_norm = units.gripper_raw_to_norm(
-            gripper_raw,
-            open_raw=self.config.gripper_open_raw,
-            closed_raw=self.config.gripper_closed_raw,
-        )
+        gripper_val = self._gripper_raw_to_public(gripper_raw)
 
         joint_pos = np.concatenate(
-            [units.joint_raw_to_rad(joint_raw), np.array([gripper_norm], dtype=np.float32)]
+            [units.joint_raw_to_rad(joint_raw), np.array([gripper_val], dtype=np.float32)]
         ).astype(np.float32)
 
         eef_state = _child(eef_msg, "end_pose", "tcp_pose", "arm_end_pose", "pose")
@@ -311,6 +326,7 @@ class PiperArm:
             open_raw=self.config.gripper_open_raw,
             closed_raw=self.config.gripper_closed_raw,
         )
+        eef_pos[6] = np.float32(gripper_val)
 
         if self._last_state is None:
             qvel = np.zeros(7, dtype=np.float32)

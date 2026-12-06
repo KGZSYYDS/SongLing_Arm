@@ -61,8 +61,8 @@ def predict_with_policy(policy: Any, images: dict[str, np.ndarray], state: np.nd
     raise TypeError("Policy must be callable or expose predict(images, state)")
 
 
-def _clip_gripper(value: float) -> float:
-    return float(np.clip(value, 0.0, 1.0))
+def _clip_gripper(value: float, low: float = 0.0, high: float = 1.0) -> float:
+    return float(np.clip(value, low, high))
 
 
 def _lowpass(
@@ -109,6 +109,8 @@ class BimanualActionSmoother:
     max_delta_eef_linear_m: float = 0.02
     max_delta_eef_angular_rad: float = 0.10
     max_gripper_delta: float = 0.15
+    gripper_min: float = 0.0
+    gripper_max: float = 1.0
     lowpass_alpha: float = 0.8
 
     def filter(
@@ -145,14 +147,14 @@ class BimanualActionSmoother:
         previous: np.ndarray | None,
     ) -> np.ndarray:
         target = np.asarray(target, dtype=np.float32).copy()
-        target[6] = _clip_gripper(target[6])
+        target[6] = _clip_gripper(target[6], self.gripper_min, self.gripper_max)
         current = np.asarray(current_obs[f"{side}_joint_pos"], dtype=np.float32)
         if self.max_joint_delta_rad > 0:
             delta = np.clip(target[:6] - current[:6], -self.max_joint_delta_rad, self.max_joint_delta_rad)
             target[:6] = current[:6] + delta
         if self.max_gripper_delta > 0:
             gripper_delta = float(np.clip(target[6] - current[6], -self.max_gripper_delta, self.max_gripper_delta))
-            target[6] = _clip_gripper(current[6] + gripper_delta)
+            target[6] = _clip_gripper(current[6] + gripper_delta, self.gripper_min, self.gripper_max)
         return _lowpass(target, previous, self.lowpass_alpha)
 
     def _smooth_absolute_eef(
@@ -163,7 +165,7 @@ class BimanualActionSmoother:
         previous: np.ndarray | None,
     ) -> np.ndarray:
         target = np.asarray(target, dtype=np.float32).copy()
-        target[6] = _clip_gripper(target[6])
+        target[6] = _clip_gripper(target[6], self.gripper_min, self.gripper_max)
         current = np.asarray(current_obs[f"{side}_eef_pos"], dtype=np.float32)
         linear_delta = _clip_vector_delta(target[:3] - current[:3], self.max_eef_linear_delta_m)
         angular_delta = _clip_vector_delta(target[3:6] - current[3:6], self.max_eef_angular_delta_rad)
@@ -171,7 +173,7 @@ class BimanualActionSmoother:
         target[3:6] = current[3:6] + angular_delta
         if self.max_gripper_delta > 0:
             gripper_delta = float(np.clip(target[6] - current[6], -self.max_gripper_delta, self.max_gripper_delta))
-            target[6] = _clip_gripper(current[6] + gripper_delta)
+            target[6] = _clip_gripper(current[6] + gripper_delta, self.gripper_min, self.gripper_max)
         return _lowpass(target, previous, self.lowpass_alpha)
 
     def _smooth_delta_eef(self, delta: np.ndarray, previous: np.ndarray | None) -> np.ndarray:

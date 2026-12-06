@@ -4,7 +4,7 @@ import atexit
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Iterable
+from typing import Iterable, Literal
 
 import numpy as np
 
@@ -36,6 +36,7 @@ class DualPiperXEnvConfig:
     enable_on_connect: bool = False
     gripper_open_raw: int = 70_000
     gripper_closed_raw: int = 0
+    gripper_unit: Literal["norm", "meter"] = "norm"
     speed_ratio: int = 100
     high_follow: bool = True
     smooth_eef: SmoothEEFConfig = field(default_factory=SmoothEEFConfig)
@@ -63,6 +64,7 @@ class DualPiperXEnv:
             enable_on_connect=self.config.enable_on_connect,
             gripper_open_raw=self.config.gripper_open_raw,
             gripper_closed_raw=self.config.gripper_closed_raw,
+            gripper_unit=self.config.gripper_unit,
             speed_ratio=self.config.speed_ratio,
             high_follow=self.config.high_follow,
         )
