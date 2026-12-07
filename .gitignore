@@ -41,9 +41,21 @@ dist/
 *.partial
 *.chunks/
 
-# Optional reference checkouts; install runtime dependencies separately
+# Build / runtime artifacts (including Robonix & kernel module builds)
+rbnx-build/
+.runtime/
+target/
+*.ko
+*.o
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+Module.symvers
+modules.order
+
+# Optional reference checkouts at repo root (managed ones live in third_party/)
 /APXinf-robo/
-/third_party/
 /robonix/
 /librealsense/
 
