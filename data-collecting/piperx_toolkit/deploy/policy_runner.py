@@ -185,6 +185,13 @@ class BimanualActionSmoother:
         return _lowpass(delta, previous, self.lowpass_alpha)
 
 
+def _read_observation(env: Any, *, include_camera: bool) -> dict[str, np.ndarray]:
+    try:
+        return env.get_observation(include_arm=True, include_camera=include_camera)
+    except TypeError:
+        return env.get_observation()
+
+
 class PolicyRunner:
     def __init__(
         self,
@@ -225,7 +232,7 @@ class PolicyRunner:
         dt = 1.0 / self.hz
         previous_action: dict[str, np.ndarray | None] | None = None
         step = 0
-        obs = self.env.get_observation()
+        obs = _read_observation(self.env, include_camera=True)
         try:
             while max_steps is None or step < max_steps:
                 t0 = time.monotonic()
@@ -236,9 +243,7 @@ class PolicyRunner:
                 if self.smoother is not None:
                     action = self.smoother.filter(action, obs, previous_action)
                 if self.execute:
-                    obs = self.env.step(action, action_mode=self.action_mode, return_observation=True)
-                else:
-                    obs = self.env.get_observation()
+                    self.env.step(action, action_mode=self.action_mode, return_observation=False)
                 if self.print_every > 0 and (step == 0 or (step + 1) % self.print_every == 0):
                     left = action["left"]
                     right = action["right"]
@@ -252,5 +257,8 @@ class PolicyRunner:
                 sleep_s = dt - (time.monotonic() - t0)
                 if sleep_s > 0:
                     time.sleep(sleep_s)
+                if max_steps is None or step < max_steps:
+                    need_cam = bool(self.policy.needs_images()) if hasattr(self.policy, "needs_images") else True
+                    obs = _read_observation(self.env, include_camera=need_cam)
         except KeyboardInterrupt:
             return

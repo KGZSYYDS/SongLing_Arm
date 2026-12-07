@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import os
 from typing import Any, Literal
 
@@ -81,6 +82,9 @@ class OpenPIRemotePolicy:
         action_dim: int | None = None,
         chunk_size: int | None = None,
         exec_chunk_size: int | None = None,
+        async_prefetch: bool = False,
+        prefetch_lead_steps: int = 12,
+        blend_steps: int = 4,
     ):
         from openpi_client import websocket_client_policy
 
@@ -96,21 +100,54 @@ class OpenPIRemotePolicy:
             exec_chunk_size = _env_int("PIPERX_OPENPI_EXEC_CHUNK_SIZE", "PIPERX_EXEC_CHUNK_SIZE")
         if exec_chunk_size is not None and exec_chunk_size < 1:
             raise ValueError(f"exec_chunk_size must be >= 1, got {exec_chunk_size}")
+        if prefetch_lead_steps < 1:
+            raise ValueError(f"prefetch_lead_steps must be >= 1, got {prefetch_lead_steps}")
+        if blend_steps < 0:
+            raise ValueError(f"blend_steps must be >= 0, got {blend_steps}")
         self.chunk_size = chunk_size
         self.exec_chunk_size = exec_chunk_size
+        self.async_prefetch = bool(async_prefetch)
+        self.prefetch_lead_steps = int(prefetch_lead_steps)
+        self.blend_steps = int(blend_steps)
         self.client = websocket_client_policy.WebsocketClientPolicy(host=host, port=port, api_key=api_key)
         self.action_queue: deque[np.ndarray] = deque()
         self.last_predict_source = "policy"
+        self._step_index = 0
+        self._next_prefetch_step = 0
+        self._pending_future: Future[list[np.ndarray]] | None = None
+        self._pending_submit_step = 0
+        self._executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="openpi-prefetch")
+            if self.async_prefetch
+            else None
+        )
 
     def get_server_metadata(self) -> dict[str, Any]:
         if hasattr(self.client, "get_server_metadata"):
             return self.client.get_server_metadata()
         return {}
 
+    def close(self) -> None:
+        self._pending_future = None
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
+
     def reset(self) -> None:
         self.action_queue.clear()
+        self._pending_future = None
+        self._step_index = 0
+        self._next_prefetch_step = 0
         if hasattr(self.client, "reset"):
             self.client.reset()
+
+    def needs_images(self) -> bool:
+        """指示下一步调用 predict() 前是否需要采集相机画面。"""
+        if not self.action_queue:
+            return True
+        if self.async_prefetch and self._pending_future is None and self._step_index >= self._next_prefetch_step:
+            return True
+        return False
 
     def make_observation(self, images: dict[str, np.ndarray], state: np.ndarray) -> dict[str, Any]:
         state = np.asarray(state, dtype=np.float32).reshape(-1)
@@ -161,7 +198,87 @@ class OpenPIRemotePolicy:
         self.action_queue.extend(actions[1:])
         return actions[0]
 
+    def _replan_trigger_steps(self, available_len: int) -> int:
+        target = available_len
+        if self.chunk_size is not None:
+            target = min(target, self.chunk_size)
+        if self.exec_chunk_size is not None:
+            target = min(target, self.exec_chunk_size)
+        return max(1, target - self.prefetch_lead_steps)
+
+    def _infer_in_worker(self, images: dict[str, np.ndarray], state: np.ndarray) -> list[np.ndarray]:
+        response = self.client.infer(self.make_observation(images, state))
+        actions = self._split_actions(response)
+        if not actions:
+            raise ValueError("OpenPI server returned no actions")
+        if self.chunk_size is not None:
+            actions = actions[: self.chunk_size]
+        if not actions:
+            raise ValueError("No actions left after chunk truncation")
+        return actions
+
+    def _install_async_chunk(self, actions: list[np.ndarray], *, elapsed_steps: int) -> np.ndarray:
+        offset = min(max(0, elapsed_steps), len(actions) - 1)
+        aligned = [a.copy() for a in actions[offset:]]
+        if self.blend_steps > 0 and self.action_queue:
+            old_tail = list(self.action_queue)
+            blend_n = min(self.blend_steps, len(old_tail), len(aligned))
+            for i in range(blend_n):
+                w = float(i + 1) / float(blend_n + 1)
+                aligned[i] = ((1.0 - w) * old_tail[i] + w * aligned[i]).astype(np.float32)
+        self.action_queue = deque(aligned[1:])
+        self._next_prefetch_step = self._step_index + self._replan_trigger_steps(len(aligned))
+        return aligned[0]
+
+    def _predict_async(self, images: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
+        assert self._executor is not None
+
+        # 1. 若后台预取已完成，按已流逝步数时间对齐并平滑接管队列
+        if self._pending_future is not None and self._pending_future.done():
+            fut = self._pending_future
+            submit_step = self._pending_submit_step
+            self._pending_future = None
+            new_actions = fut.result()
+            action = self._install_async_chunk(new_actions, elapsed_steps=self._step_index - submit_step)
+            self.last_predict_source = "policy_async"
+            self._step_index += 1
+            return action
+
+        # 2. 若队列仍有余量：按需在后台触发下一次推理，本步零等待弹队头
+        if self.action_queue:
+            if self._pending_future is None and self._step_index >= self._next_prefetch_step:
+                imgs_copy = {k: np.asarray(v).copy() for k, v in images.items()}
+                state_copy = np.asarray(state, dtype=np.float32).copy()
+                self._pending_submit_step = self._step_index
+                self._pending_future = self._executor.submit(self._infer_in_worker, imgs_copy, state_copy)
+                self.last_predict_source = "queue_prefetch"
+            else:
+                self.last_predict_source = "queue"
+            self._step_index += 1
+            return self.action_queue.popleft()
+
+        # 3. 队列耗尽（首次调用或罕见长尾超时）：等待在途结果或同步发起一次
+        if self._pending_future is not None:
+            fut = self._pending_future
+            submit_step = self._pending_submit_step
+            self._pending_future = None
+            new_actions = fut.result()
+            action = self._install_async_chunk(new_actions, elapsed_steps=self._step_index - submit_step)
+            self.last_predict_source = "policy_wait"
+            self._step_index += 1
+            return action
+
+        imgs_copy = {k: np.asarray(v).copy() for k, v in images.items()}
+        state_copy = np.asarray(state, dtype=np.float32).copy()
+        new_actions = self._executor.submit(self._infer_in_worker, imgs_copy, state_copy).result()
+        action = self._install_async_chunk(new_actions, elapsed_steps=0)
+        self.last_predict_source = "policy"
+        self._step_index += 1
+        return action
+
     def predict(self, images: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
+        if self.async_prefetch:
+            return self._predict_async(images, state)
         if self.action_queue:
             self.last_predict_source = "queue"
             return self.action_queue.popleft()

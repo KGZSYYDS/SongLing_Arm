@@ -7,7 +7,10 @@ from typing import Literal, Protocol, SupportsIndex, TypeVar
 
 import jax
 import jax.numpy as jnp
-import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
+try:
+    import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
+except ImportError:  # 端侧推理与 PiPER SQLite 数据集无需安装 lerobot
+    lerobot_dataset = None
 import numpy as np
 import torch
 

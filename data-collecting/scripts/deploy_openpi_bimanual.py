@@ -92,6 +92,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Only execute/cache this many actions from each policy inference. Defaults to --chunk-size.",
     )
+    openpi.add_argument(
+        "--async-prefetch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prefetch the next action chunk in a background thread before the current chunk ends to eliminate chunk-boundary pauses.",
+    )
+    openpi.add_argument(
+        "--prefetch-lead-steps",
+        type=int,
+        default=12,
+        help="Steps ahead of exec-chunk-size to trigger background prefetch (at 30 Hz, 12 steps = 400 ms lead time).",
+    )
+    openpi.add_argument(
+        "--chunk-blend-steps",
+        type=int,
+        default=4,
+        help="Linear transition steps blended between old and new chunks when async prefetch swaps in (0 = off).",
+    )
 
     control = parser.add_argument_group("control loop")
     control.add_argument(
@@ -253,7 +271,11 @@ def build_smoother(args: argparse.Namespace) -> BimanualActionSmoother | None:
     )
 
 
-def read_timed_observation(env: DualPiperXEnv) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+def read_timed_observation(
+    env: DualPiperXEnv,
+    *,
+    include_camera: bool = True,
+) -> tuple[dict[str, np.ndarray], dict[str, float]]:
     obs: dict[str, np.ndarray] = {}
     metrics: dict[str, float] = {}
     timestamps = []
@@ -270,10 +292,11 @@ def read_timed_observation(env: DualPiperXEnv) -> tuple[dict[str, np.ndarray], d
     metrics["arm_ms"] = (time.monotonic() - arm_t0) * 1000.0
 
     camera_t0 = time.monotonic()
-    for name, camera in env.cameras.cameras.items():
-        one_t0 = time.monotonic()
-        obs[f"{name}_color"] = camera.read()
-        metrics[f"{name}_ms"] = (time.monotonic() - one_t0) * 1000.0
+    if include_camera:
+        for name, camera in env.cameras.cameras.items():
+            one_t0 = time.monotonic()
+            obs[f"{name}_color"] = camera.read()
+            metrics[f"{name}_ms"] = (time.monotonic() - one_t0) * 1000.0
     metrics["camera_ms"] = (time.monotonic() - camera_t0) * 1000.0
     metrics["obs_ms"] = metrics["arm_ms"] + metrics["camera_ms"]
     metrics["camera_fps"] = 1000.0 / metrics["camera_ms"] if metrics["camera_ms"] > 0 else 0.0
@@ -300,7 +323,8 @@ def run_timing_profile(
         while max_steps is None or step < max_steps:
             loop_t0 = time.monotonic()
 
-            obs, obs_metrics = read_timed_observation(env)
+            need_cam = bool(policy.needs_images()) if hasattr(policy, "needs_images") else True
+            obs, obs_metrics = read_timed_observation(env, include_camera=need_cam)
             state = default_state(obs)
             images = default_images(obs)
 
@@ -376,6 +400,9 @@ def main() -> None:
         action_dim=args.action_dim,
         chunk_size=args.chunk_size,
         exec_chunk_size=args.exec_chunk_size,
+        async_prefetch=args.async_prefetch,
+        prefetch_lead_steps=args.prefetch_lead_steps,
+        blend_steps=args.chunk_blend_steps,
     )
     metadata = policy.get_server_metadata()
     if metadata:
@@ -391,10 +418,16 @@ def main() -> None:
     max_steps = resolve_max_steps(args)
     smoother = build_smoother(args)
 
+    prefetch_desc = (
+        f"on(lead={args.prefetch_lead_steps},blend={args.chunk_blend_steps})"
+        if args.async_prefetch
+        else "off"
+    )
     print(
         f"action_mode={args.action_mode} chunk_size={args.chunk_size} "
         f"exec_chunk_size={args.exec_chunk_size or args.chunk_size} hz={args.hz} "
-        f"host={args.host}:{args.port} smooth={'off' if smoother is None else 'on'}"
+        f"host={args.host}:{args.port} smooth={'off' if smoother is None else 'on'} "
+        f"async_prefetch={prefetch_desc}"
     )
     print("DRY-RUN: actions will not be sent." if not args.execute else "EXECUTE: actions will be sent to the robot.")
 
@@ -417,6 +450,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("Interrupted, stopping deployment.")
     finally:
+        policy.close()
         env.close()
 
 

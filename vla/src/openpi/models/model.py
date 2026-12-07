@@ -312,7 +312,9 @@ def restore_params(
 
     with ocp.PyTreeCheckpointer() as ckptr:
         metadata = ckptr.metadata(params_path)
-        item = {"params": metadata["params"]}
+        # 兼容 orbax-checkpoint >=0.12 返回 StepMetadata 对象，旧版直接返回字典
+        item_meta = getattr(metadata, "item_metadata", metadata)
+        item = {"params": item_meta["params"]}
 
         params = ckptr.restore(
             params_path,
