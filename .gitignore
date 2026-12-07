@@ -43,6 +43,7 @@ dist/
 
 # Optional reference checkouts; install runtime dependencies separately
 /APXinf-robo/
+/third_party/
 /robonix/
 /librealsense/
 
