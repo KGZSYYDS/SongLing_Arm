@@ -1,0 +1,25 @@
+manifestVersion: 1
+
+package:
+  name: com.songling.skill.piper_vla
+  version: 0.1.0
+  vendor: songling
+  description: Dual-arm AgileX Piper VLA manipulation skill backed by OpenPI/APXinf-robo.
+  tags: [skill, vla, manipulation, piper]
+  license: Apache-2.0
+
+build: bash scripts/build.sh
+start: bash scripts/start.sh
+
+stop: |
+  pkill -TERM -f "[p]iper_vla.driver" 2>/dev/null || true
+
+capabilities:
+  - name: robonix/skill/piper_vla/run
+    transport: mcp
+  - name: robonix/skill/piper_vla/run/status
+    transport: mcp
+  - name: robonix/skill/piper_vla/run/cancel
+    transport: mcp
+
+depends: []

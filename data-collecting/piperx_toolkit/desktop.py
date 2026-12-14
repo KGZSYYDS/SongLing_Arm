@@ -1,6 +1,8 @@
 """Desktop UI for PiPER capture and playback."""
 
+import argparse
 from io import BytesIO
+import os
 from queue import Empty, Queue
 import sqlite3
 from threading import Thread
@@ -15,7 +17,7 @@ from ui.device_mapping import (
     load_device_settings, save_device_settings,
 )
 from .can_input import ArmChannel, discover_arms, socketcan_ports
-from .capture import EPISODE_ROOT, CaptureSession, camera_devices
+from .capture import EPISODE_ROOT, CaptureSession, camera_devices, resolve_episode_root
 from .joint_curves import FOLLOWER, MASTER, JointCurves
 from .sync_episode import EpisodeStore
 from .sync_monitor import JOINT_IDS, OFFSETS, TARGET_IDS
@@ -64,9 +66,10 @@ class CameraPreview:
 
 
 class CaptureApp:
-    def __init__(self, root, store=None, *, settings_path=SETTINGS_PATH):
+    def __init__(self, root, store=None, *, settings_path=SETTINGS_PATH, require_targets: bool = False):
         self.root = root
-        self.store = store or EpisodeStore(EPISODE_ROOT)
+        self.store = store or EpisodeStore(resolve_episode_root())
+        self.require_targets = bool(require_targets)
         self.settings_path = settings_path
         self.settings = {}
         self.active_profile = None
@@ -97,7 +100,8 @@ class CaptureApp:
         self.replay_data = None
         self.visible_cameras = ()
 
-        root.title("PiPER 数据采集")
+        mode_tag = " [正式目标校验]" if self.require_targets else ""
+        root.title(f"PiPER 数据采集{mode_tag} · {self.store.root}")
         root.geometry("1200x780")
         root.minsize(950, 660)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -327,7 +331,7 @@ class CaptureApp:
         self.reported_record_error = None
         cameras, bindings = self.assignments(settings)
         if cameras or bindings:
-            self.session = CaptureSession(self.store, cameras, bindings)
+            self.session = CaptureSession(self.store, cameras, bindings, require_targets=self.require_targets)
             self.session_ports = {binding[0] for binding in bindings.values()}
             self.state.set("等待设备数据")
         else:
@@ -470,6 +474,13 @@ class CaptureApp:
                 details = f"{details}\n无反馈".strip()
             elif source:
                 details = f"{details}\n关节 {source['rate']:g} Hz\n夹爪 {source['gripper_rate']:g} Hz".strip()
+                if self.require_targets or source.get("target_age_ms") is not None:
+                    t_rate = source.get("target_rate", 0.0)
+                    tg_rate = source.get("target_gripper_rate", 0.0)
+                    if source.get("target_ready") and t_rate == 0 and tg_rate == 0:
+                        details = f"{details}\n目标 保持中".strip()
+                    else:
+                        details = f"{details}\n目标 {t_rate:g}/{tg_rate:g} Hz".strip()
             if ids and len(ids) == 1:
                 label = ARM_LABELS[arm]
             self.pair_labels[arm].set(f"{label}\n{details}" if details else label)
@@ -482,7 +493,7 @@ class CaptureApp:
                 self.session.monitor.start_episode()
             except (OSError, RuntimeError) as error:
                 self.errors.append(str(error))
-                self.state.set("录制失败")
+                self.state.set(f"录制失败：{error}")
             self.refresh_controls(self.session.monitor.snapshot())
 
     def stop_recording(self):
@@ -668,13 +679,18 @@ class CaptureApp:
         return writer is not None and not writer.done.is_set()
 
     @staticmethod
-    def arm_connection(source, *, active=True):
+    def arm_connection(source, *, active=True, require_targets=False):
         if not active or not source:
             return "● 未连接", "#dc2626"
         if source.get("error"):
             return "● 连接异常", "#dc2626"
         age = source.get("age_ms")
         if age is not None and age < 800 and source.get("rate", 0) > 0:
+            if require_targets:
+                if not source.get("target_ready"):
+                    return "● 晃主臂激活", "#d97706"
+                if source.get("target_rate", 0) <= 0:
+                    return "● 已连接(保持)", "#15803d"
             return "● 已连接", "#15803d"
         return "● 未连接", "#dc2626"
 
@@ -709,7 +725,7 @@ class CaptureApp:
         self.live_button.configure(state="normal" if self.replay else "disabled")
         for side, label in self.arm_status_labels.items():
             source = snapshot["sources"].get(side, {}) if snapshot else {}
-            text, color = self.arm_connection(source, active=active)
+            text, color = self.arm_connection(source, active=active, require_targets=self.require_targets)
             label.configure(text=text, foreground=color)
 
     def tick(self):
@@ -775,10 +791,24 @@ class CaptureApp:
             self.session.disconnect()
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="PiPER 桌面数据采集与回放")
+    parser.add_argument(
+        "--episode-root",
+        default=None,
+        help="覆盖录制存储目录（优先级高于 PIPER_EPISODE_ROOT，默认仓库 data/）",
+    )
+    parser.add_argument(
+        "--require-targets",
+        action="store_true",
+        default=os.environ.get("PIPER_REQUIRE_TARGETS", "").strip().lower() in {"1", "true", "yes"},
+        help="正式采集模式：强制要求三相机、双从臂及双主臂目标全部在线且配对",
+    )
+    args = parser.parse_args(argv)
+    store = EpisodeStore(resolve_episode_root(args.episode_root))
     root = tk.Tk()
     try:
-        CaptureApp(root, settings_path=SETTINGS_PATH)
+        CaptureApp(root, store=store, settings_path=SETTINGS_PATH, require_targets=args.require_targets)
     except (OSError, ValueError) as error:
         messagebox.showerror("PiPER 数据采集", str(error), parent=root)
         root.destroy()

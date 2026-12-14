@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from piperx_toolkit import DualPiperXEnv
@@ -21,7 +22,12 @@ from piperx_toolkit.deploy.policy_runner import (
     split_bimanual_action,
 )
 from piperx_toolkit.utils.logging import setup_logging
-from scripts.deploy_openpi_bimanual import ACTION_MODES, build_env_config, build_smoother
+from deploy_openpi_bimanual import (
+    ACTION_MODES,
+    build_env_config,
+    build_smoother,
+    validate_server_contract,
+)
 
 CAMERA_ORDER = ("front", "left_wrist", "right_wrist")
 HIGHGUI_ERROR_MARKERS = (
@@ -48,8 +54,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     env = parser.add_argument_group("environment")
     env.add_argument("--config", default="configs/dual_piperx.yaml", help="Robot/camera YAML config.")
+    env.add_argument(
+        "--desktop-config",
+        default=None,
+        help="Optional desktop collector JSON (e.g. .work/data-collecting/desktop.json) to resolve cameras and CAN ports.",
+    )
     env.add_argument("--backend", default="sdk", choices=["sdk", "mock"])
     env.add_argument("--camera-backend", default="realsense", choices=["realsense", "mock", "opencv"])
+    env.add_argument(
+        "--gripper-unit",
+        default="meter",
+        choices=["norm", "meter"],
+        help="Gripper representation: 'meter' (matches pi0.5 training) or 'norm' ([0,1]).",
+    )
     env.add_argument("--speed-ratio", type=int, default=100, help="Override arm speed_ratio from config.")
 
     openpi = parser.add_argument_group("openpi server")
@@ -57,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     openpi.add_argument("--port", type=int, default=8000, help="OpenPI policy server port.")
     openpi.add_argument("--api-key", default=None, help="Optional websocket API key.")
     openpi.add_argument("--prompt", default="", help="Language prompt sent with each observation.")
-    openpi.add_argument("--observation-format", default="piperx", choices=["aloha", "piperx"])
+    openpi.add_argument("--observation-format", default="aloha", choices=["aloha", "piperx"])
     openpi.add_argument("--image-resize", type=int, default=224, help="Policy image resize (square).")
     openpi.add_argument("--action-dim", type=int, default=14, help="Bimanual action dimension.")
     openpi.add_argument("--chunk-size", type=int, default=10, help="Actions to keep from each OpenPI response chunk.")
@@ -324,8 +341,14 @@ def execute_chunk_steps(
     for idx, row in enumerate(chunk[:steps]):
         loop_t0 = time.monotonic()
         action = split_bimanual_action(row)
+        if hasattr(env, "validate_action"):
+            env.validate_action(action, action_mode=args.action_mode)
         if smoother is not None:
             action = smoother.filter(action, obs, last_action)
+        if not args.allow_teaching_mode and hasattr(env, "guard_can_accept_motion"):
+            env.guard_can_accept_motion()
+        if hasattr(env, "check_cameras_healthy"):
+            env.check_cameras_healthy()
         env.step(action, action_mode=args.action_mode, return_observation=False)
         last_action = action
         print(f"executed_action_index={idx} left={action['left']} right={action['right']}")
@@ -410,31 +433,69 @@ def main() -> None:
     args = build_parser().parse_args()
     setup_logging()
 
-    policy = OpenPIRemotePolicy(
-        host=args.host,
-        port=args.port,
-        api_key=args.api_key,
-        prompt=args.prompt,
-        observation_format=args.observation_format,
-        resize=args.image_resize,
-        action_dim=args.action_dim,
-        chunk_size=None,
-    )
-    metadata: dict[str, Any] = policy.get_server_metadata()
-    if metadata:
-        print(f"OpenPI server metadata: {metadata}")
-
-    env = DualPiperXEnv(build_env_config(args))
-    print(
-        f"step_mode action_mode={args.action_mode} chunk_size={args.chunk_size} hz={args.hz} "
-        f"host={args.host}:{args.port} execute_steps={args.execute_steps}"
-    )
-    print("DRY-RUN: actions will not be sent." if not args.execute else "EXECUTE: selected actions will be sent.")
+    env_cfg = build_env_config(args)
+    env = DualPiperXEnv(env_cfg, auto_connect=False)
+    policy: OpenPIRemotePolicy | None = None
+    arms_enabled = False
     try:
+        def _validate_raw_vec(vec: np.ndarray) -> None:
+            env.validate_action(split_bimanual_action(vec), action_mode=args.action_mode)
+
+        policy = OpenPIRemotePolicy(
+            host=args.host,
+            port=args.port,
+            api_key=args.api_key,
+            prompt=args.prompt,
+            observation_format=args.observation_format,
+            resize=args.image_resize,
+            action_dim=args.action_dim,
+            chunk_size=None,
+            require_all_cameras=bool(args.execute),
+            action_validator=_validate_raw_vec,
+        )
+        metadata: dict[str, Any] = policy.get_server_metadata()
+        if metadata:
+            print(f"OpenPI server metadata: {metadata}")
+        validate_server_contract(metadata or {}, args)
+
+        env.connect()
+        if args.execute and args.backend == "sdk":
+            if args.allow_teaching_mode:
+                raise RuntimeError("实机单步执行禁止使用 --allow-teaching-mode 绕过模式检查")
+            if args.camera_backend == "mock":
+                raise RuntimeError("实机单步执行禁止使用 mock 相机")
+        if args.execute and not args.allow_teaching_mode:
+            env.guard_can_accept_motion()
+        if args.execute:
+            missing_cams = [c for c in ("front", "left_wrist", "right_wrist") if c not in env.cameras.cameras]
+            if missing_cams:
+                raise RuntimeError(f"实机单步执行缺少必需相机 {missing_cams}")
+            env.check_cameras_healthy()
+            # 首帧干跑预检后再使能双臂
+            pre_obs = env.get_observation(include_arm=True, include_camera=True)
+            infer_chunk(policy, default_images(pre_obs), default_state(pre_obs), chunk_size=args.chunk_size)
+            if not args.allow_teaching_mode:
+                env.guard_can_accept_motion()
+            env.check_cameras_healthy()
+            env.enable_arms()
+            arms_enabled = True
+
+        print(
+            f"step_mode action_mode={args.action_mode} chunk_size={args.chunk_size} hz={args.hz} "
+            f"host={args.host}:{args.port} execute_steps={args.execute_steps}"
+        )
+        print("DRY-RUN: actions will not be sent." if not args.execute else "EXECUTE: selected actions will be sent.")
         run_step_deploy(env, policy, args)
     except KeyboardInterrupt:
         print("Interrupted, stopping step deployment.")
     finally:
+        if arms_enabled:
+            env.safe_stop()
+        if policy is not None:
+            try:
+                policy.close()
+            except Exception:
+                pass
         env.close()
 
 

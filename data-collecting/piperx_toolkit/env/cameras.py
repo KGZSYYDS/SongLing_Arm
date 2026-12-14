@@ -35,6 +35,14 @@ class CameraConfig:
     width: int = 640
     height: int = 480
     fps: int = 30
+    max_frame_age_s: float = 0.5
+
+
+@dataclass(frozen=True)
+class CameraFrameMeta:
+    frame_number: int
+    capture_time: float
+    arrival_monotonic: float
 
 
 class BaseCamera:
@@ -43,6 +51,14 @@ class BaseCamera:
 
     def read(self) -> np.ndarray:
         raise NotImplementedError
+
+    def read_with_meta(self) -> tuple[np.ndarray, CameraFrameMeta]:
+        frame = self.read()
+        now_m = time.monotonic()
+        return frame, CameraFrameMeta(frame_number=0, capture_time=time.time(), arrival_monotonic=now_m)
+
+    def health_check(self, *, max_age_s: float | None = None) -> None:
+        return None
 
     def close(self) -> None:
         raise NotImplementedError
@@ -111,9 +127,12 @@ class RealSenseCamera(BaseCamera):
     串行阻塞 wait_for_frames() 导致掉频和陈旧帧积压。
     """
 
-    def __init__(self, config: CameraConfig, *, threaded: bool = True):
+    def __init__(self, config: CameraConfig, *, threaded: bool = True, max_frame_age_s: float | None = None):
         self.config = config
         self.threaded = threaded
+        self.max_frame_age_s = (
+            float(config.max_frame_age_s) if max_frame_age_s is None else float(max_frame_age_s)
+        )
         self.pipeline = None
         self.serial = str(config.device)
         if not self.serial or self.serial == "0":
@@ -126,9 +145,11 @@ class RealSenseCamera(BaseCamera):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._latest_frame: np.ndarray | None = None
+        self._latest_meta: CameraFrameMeta | None = None
+        self._fallback_frame_seq = 0
         self._error: Exception | None = None
 
-    def _capture_once(self, timeout_ms: int = 5000) -> np.ndarray:
+    def _capture_once_with_meta(self, timeout_ms: int = 5000) -> tuple[np.ndarray, CameraFrameMeta]:
         if self.pipeline is None:
             raise RuntimeError(f"RealSense camera {self.config.name} is not connected")
         import cv2
@@ -137,20 +158,40 @@ class RealSenseCamera(BaseCamera):
         color_frame = frames.get_color_frame()
         if not color_frame:
             raise RuntimeError(f"RealSense camera {self.config.name} returned no color frame")
+        arrival_m = time.monotonic()
+        if hasattr(color_frame, "get_frame_number"):
+            frame_number = int(color_frame.get_frame_number())
+        else:
+            self._fallback_frame_seq += 1
+            frame_number = self._fallback_frame_seq
+        if hasattr(color_frame, "get_timestamp"):
+            raw_ts = float(color_frame.get_timestamp())
+            capture_time = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts
+        else:
+            capture_time = time.time()
         img = np.asanyarray(color_frame.get_data())
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         if img_rgb.shape[1] != self.config.width or img_rgb.shape[0] != self.config.height:
             img_rgb = cv2.resize(img_rgb, (self.config.width, self.config.height), interpolation=cv2.INTER_AREA)
+        return img_rgb, CameraFrameMeta(
+            frame_number=frame_number,
+            capture_time=capture_time,
+            arrival_monotonic=arrival_m,
+        )
+
+    def _capture_once(self, timeout_ms: int = 5000) -> np.ndarray:
+        img_rgb, _ = self._capture_once_with_meta(timeout_ms=timeout_ms)
         return img_rgb
 
     def _reader_loop(self) -> None:
         consecutive_errors = 0
         while not self._stop.is_set():
             try:
-                frame = self._capture_once(timeout_ms=1000)
+                frame, meta = self._capture_once_with_meta(timeout_ms=1000)
                 consecutive_errors = 0
                 with self._lock:
                     self._latest_frame = frame
+                    self._latest_meta = meta
                     self._error = None
                 self._ready.set()
             except Exception as exc:
@@ -166,6 +207,10 @@ class RealSenseCamera(BaseCamera):
                         break
 
     def connect(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            raise RuntimeError(
+                f"RealSense camera {self.config.name} previous reader thread is still alive; refusing reconnect"
+            )
         try:
             rs = load_realsense()
         except ImportError as exc:
@@ -196,6 +241,7 @@ class RealSenseCamera(BaseCamera):
             self._ready.clear()
             with self._lock:
                 self._latest_frame = None
+                self._latest_meta = None
                 self._error = None
             self._thread = threading.Thread(
                 target=self._reader_loop,
@@ -206,37 +252,75 @@ class RealSenseCamera(BaseCamera):
             if not self._ready.wait(timeout=5.0):
                 self.close()
                 raise RuntimeError(f"RealSense camera {self.config.name} (serial={self.serial}) timed out waiting for first frame")
+            startup_err: Exception | None = None
             with self._lock:
                 if self._error is not None and self._latest_frame is None:
-                    err = self._error
-                    self.close()
-                    raise RuntimeError(f"RealSense camera {self.config.name} failed on startup: {err}") from err
+                    startup_err = self._error
+            # 必须在释放 self._lock 后调用 self.close()，避免同线程重复获取非重入锁死锁
+            if startup_err is not None:
+                self.close()
+                raise RuntimeError(f"RealSense camera {self.config.name} failed on startup: {startup_err}") from startup_err
 
-    def read(self) -> np.ndarray:
+    def _validate_freshness_locked(self, max_age_s: float | None = None) -> None:
+        if self._error is not None:
+            raise RuntimeError(f"RealSense camera {self.config.name} stream error: {self._error}") from self._error
+        if self._latest_frame is None or self._latest_meta is None:
+            raise RuntimeError(f"RealSense camera {self.config.name} has no frame available")
+        limit = self.max_frame_age_s if max_age_s is None else float(max_age_s)
+        if limit > 0:
+            age_s = time.monotonic() - self._latest_meta.arrival_monotonic
+            if age_s > limit:
+                raise RuntimeError(
+                    f"RealSense camera {self.config.name} frame is stale "
+                    f"(age={age_s:.3f}s > max_frame_age_s={limit:.3f}s, frame={self._latest_meta.frame_number})"
+                )
+
+    def health_check(self, *, max_age_s: float | None = None) -> None:
         if self.pipeline is None:
             raise RuntimeError(f"RealSense camera {self.config.name} is not connected")
         if not self.threaded:
-            return self._capture_once(timeout_ms=5000)
+            return
+        if self._thread is None or not self._thread.is_alive():
+            with self._lock:
+                err = self._error
+            raise RuntimeError(
+                f"RealSense camera {self.config.name} reader thread is not alive"
+                + (f": {err}" if err is not None else "")
+            )
         with self._lock:
-            if self._error is not None:
-                raise RuntimeError(f"RealSense camera {self.config.name} stream error: {self._error}") from self._error
-            if self._latest_frame is None:
-                raise RuntimeError(f"RealSense camera {self.config.name} has no frame available")
-            return self._latest_frame.copy()
+            self._validate_freshness_locked(max_age_s=max_age_s)
+
+    def read_with_meta(self) -> tuple[np.ndarray, CameraFrameMeta]:
+        if self.pipeline is None:
+            raise RuntimeError(f"RealSense camera {self.config.name} is not connected")
+        if not self.threaded:
+            return self._capture_once_with_meta(timeout_ms=5000)
+        with self._lock:
+            self._validate_freshness_locked()
+            assert self._latest_frame is not None and self._latest_meta is not None
+            return self._latest_frame.copy(), self._latest_meta
+
+    def read(self) -> np.ndarray:
+        frame, _ = self.read_with_meta()
+        return frame
 
     def close(self) -> None:
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
         if self.pipeline is not None:
             try:
                 self.pipeline.stop()
             except Exception:
                 pass
             self.pipeline = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                logger.warning("RealSense camera %s reader thread did not exit within 2.0s", self.config.name)
+            else:
+                self._thread = None
         with self._lock:
             self._latest_frame = None
+            self._latest_meta = None
             self._error = None
 
 
@@ -246,25 +330,39 @@ class CameraManager:
         self.cameras: dict[str, BaseCamera] = {}
 
     def connect(self) -> None:
-        for name, cfg in self.configs.items():
-            camera: BaseCamera
-            if cfg.backend == "mock":
-                camera = MockCamera(cfg)
-            elif cfg.backend == "opencv":
-                camera = OpenCVCamera(cfg)
-            elif cfg.backend == "realsense":
-                camera = RealSenseCamera(cfg)
-            else:
-                raise ValueError(f"Unsupported camera backend for {name}: {cfg.backend}")
-            camera.connect()
-            self.cameras[name] = camera
+        try:
+            for name, cfg in self.configs.items():
+                camera: BaseCamera
+                if cfg.backend == "mock":
+                    camera = MockCamera(cfg)
+                elif cfg.backend == "opencv":
+                    camera = OpenCVCamera(cfg)
+                elif cfg.backend == "realsense":
+                    camera = RealSenseCamera(cfg)
+                else:
+                    raise ValueError(f"Unsupported camera backend for {name}: {cfg.backend}")
+                camera.connect()
+                self.cameras[name] = camera
+        except Exception:
+            self.close()
+            raise
+
+    def health_check(self, *, max_age_s: float | None = None) -> None:
+        for name, camera in self.cameras.items():
+            try:
+                camera.health_check(max_age_s=max_age_s)
+            except Exception as exc:
+                raise RuntimeError(f"Camera '{name}' health check failed: {exc}") from exc
 
     def read_all(self) -> dict[str, np.ndarray]:
         return {name: camera.read() for name, camera in self.cameras.items()}
 
     def close(self) -> None:
-        for camera in self.cameras.values():
-            camera.close()
+        for name, camera in list(self.cameras.items()):
+            try:
+                camera.close()
+            except Exception:
+                logger.exception("Failed to close camera %s", name)
         self.cameras.clear()
 
 

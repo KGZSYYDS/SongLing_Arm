@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 import math
 import multiprocessing as mp
+import os
 from pathlib import Path
 from queue import Empty, Full
 import threading
@@ -22,6 +23,14 @@ from .sync_monitor import (
 
 
 EPISODE_ROOT = Path(__file__).resolve().parents[2] / "data"
+
+
+def resolve_episode_root(cli_root: str | Path | None = None) -> Path:
+    """按 CLI > PIPER_EPISODE_ROOT > 默认目录 解析录制存储根目录。"""
+    raw = cli_root or os.environ.get("PIPER_EPISODE_ROOT")
+    if raw:
+        return Path(raw).expanduser().resolve(strict=False)
+    return EPISODE_ROOT
 
 
 @dataclass(frozen=True)
@@ -44,6 +53,12 @@ class SourceStatus:
     times: deque[float] = field(default_factory=lambda: deque(maxlen=800))
     grip_times: deque[float] = field(default_factory=lambda: deque(maxlen=800))
     incomplete: int = 0
+    target_seen: float | None = None
+    target_times: deque[float] = field(default_factory=lambda: deque(maxlen=800))
+    target_grip_times: deque[float] = field(default_factory=lambda: deque(maxlen=800))
+    target_incomplete: int = 0
+    has_target_joint: bool = False
+    has_target_gripper: bool = False
 
     def payload(self, now: float) -> dict:
         def rate(times: deque[float]) -> float:
@@ -52,17 +67,38 @@ class SourceStatus:
                 return 0.0
             return round((len(recent) - 1) / (recent[-1] - recent[0]), 1)
 
-        return {"label": self.label, "error": self.error,
-                "age_ms": None if self.seen is None else round((now - self.seen) * 1000),
-                "rate": rate(self.times), "gripper_rate": rate(self.grip_times), "incomplete": self.incomplete}
+        return {
+            "label": self.label,
+            "error": self.error,
+            "age_ms": None if self.seen is None else round((now - self.seen) * 1000),
+            "rate": rate(self.times),
+            "gripper_rate": rate(self.grip_times),
+            "incomplete": self.incomplete,
+            "target_age_ms": None if self.target_seen is None else round((now - self.target_seen) * 1000),
+            "target_rate": rate(self.target_times),
+            "target_gripper_rate": rate(self.target_grip_times),
+            "target_incomplete": self.target_incomplete,
+            "target_ready": bool(self.has_target_joint and self.has_target_gripper),
+        }
 
 
 class Monitor:
     def __init__(self, args: CaptureSettings, cameras: tuple[str, ...], arms: tuple[str, ...],
-                 store: EpisodeStore):
+                 store: EpisodeStore, *, required_targets: tuple[str, ...] = (),
+                 require_all_sources: bool = False, hold_targets: bool = False):
+        self.required_targets = tuple(required_targets)
+        self.require_all_sources = bool(require_all_sources)
+        self.hold_targets = bool(hold_targets)
         self.matcher = CameraMatcher(tuple(cameras), tuple(arms), max_skew=args.max_skew_ms / 1000,
-                                     max_gripper_skew=args.max_gripper_age_ms / 1000, wait=args.wait_ms / 1000)
-        self.layout = {"cameras": list(cameras), "arms": list(arms), "mock": args.mock}
+                                     max_gripper_skew=args.max_gripper_age_ms / 1000, wait=args.wait_ms / 1000,
+                                     required_targets=self.required_targets, hold_targets=self.hold_targets)
+        self.layout = {
+            "cameras": list(cameras),
+            "arms": list(arms),
+            "mock": args.mock,
+            "required_targets": list(self.required_targets),
+            "hold_targets": self.hold_targets,
+        }
         self.config = {"max_skew_ms": args.max_skew_ms, "max_gripper_skew_ms": args.max_gripper_age_ms,
                        "wait_ms": args.wait_ms, "width": args.width, "height": args.height, "fps": args.fps}
         self.store = store
@@ -97,16 +133,21 @@ class Monitor:
         now = time.monotonic()
         with self.lock:
             status = self.status[arm]
-            if not leader:
+            if leader:
+                status.target_seen = now
+                status.target_incomplete += skipped
+            else:
                 status.seen = now
                 status.incomplete += skipped
             if isinstance(sample, JointSample):
-                if not leader:
-                    status.times.append(now)
+                if leader:
+                    status.has_target_joint = True
+                (status.target_times if leader else status.times).append(now)
                 self.matcher.push_joint(arm, sample, leader=leader)
             elif isinstance(sample, GripperSample):
-                if not leader:
-                    status.grip_times.append(now)
+                if leader:
+                    status.has_target_gripper = True
+                (status.target_grip_times if leader else status.grip_times).append(now)
                 self.matcher.push_gripper(arm, sample, leader=leader)
             else:
                 return
@@ -131,16 +172,17 @@ class Monitor:
         def latest(buffer, max_age):
             if buffer.samples:
                 sample = buffer.samples[-1]
-                if -.1 <= wall - sample.timestamp <= max_age:
+                if max_age is None or -.1 <= wall - sample.timestamp <= max_age:
                     return sample
             return None
 
+        target_age = None if self.hold_targets else .1
         self.history.append(chart_row({
             "time": wall,
             "arms": {arm: arm_view(latest(self.matcher.joints[arm], .2), latest(self.matcher.grippers[arm], .2))
                      for arm in self.layout["arms"]},
-            "targets": {arm: arm_view(latest(self.matcher.target_joints[arm], .1),
-                                     latest(self.matcher.target_grippers[arm], .1))
+            "targets": {arm: arm_view(latest(self.matcher.target_joints[arm], target_age),
+                                     latest(self.matcher.target_grippers[arm], target_age))
                         for arm in self.layout["arms"]},
         }))
 
@@ -148,12 +190,48 @@ class Monitor:
         status = self.status.get("front")
         return status is not None and status.seen is not None and now - status.seen < .8
 
+    def readiness_issues(self, now: float) -> list[str]:
+        issues: list[str] = []
+        if not self.front_is_live(now):
+            issues.append("前视相机没有画面")
+        if not self.require_all_sources:
+            return issues
+        for cam in CAMERA_NAMES:
+            st = self.status.get(cam)
+            if st is None or st.seen is None or now - st.seen >= 0.8:
+                issues.append(f"相机 {cam} 未在线")
+        for arm in ARM_NAMES:
+            st = self.status.get(arm)
+            if st is None or st.seen is None or now - st.seen >= 0.8:
+                issues.append(f"从臂 {arm} 无反馈")
+            else:
+                p = st.payload(now)
+                if p["rate"] <= 0 or p["gripper_rate"] <= 0:
+                    issues.append(f"从臂 {arm} 关节或夹爪反馈频率为 0")
+        for arm in self.required_targets:
+            st = self.status.get(arm)
+            if st is None:
+                issues.append(f"主臂目标 {arm} 未配置")
+            elif self.hold_targets:
+                # 零阶保持模式：只要连接后收到过该侧主臂的关节+夹爪目标即可，静止停发时自动保持最后目标
+                if not (st.has_target_joint and st.has_target_gripper):
+                    issues.append(f"主臂目标 {arm} 尚未激活（请轻晃一下该侧主臂和夹爪）")
+            else:
+                if st.target_seen is None or now - st.target_seen >= 0.8:
+                    issues.append(f"主臂目标 {arm} 未在线")
+                else:
+                    p = st.payload(now)
+                    if p["target_rate"] <= 0 or p["target_gripper_rate"] <= 0:
+                        issues.append(f"主臂目标 {arm} 关节或夹爪指令频率为 0")
+        return issues
+
     def start_episode(self) -> dict:
         with self.lock:
             if self.writer is not None and not self.writer.done.is_set():
                 raise RuntimeError("当前已有 episode 正在录制或保存")
-            if not self.front_is_live(time.monotonic()):
-                raise RuntimeError("前视相机没有画面")
+            issues = self.readiness_issues(time.monotonic())
+            if issues:
+                raise RuntimeError("；".join(issues))
             self.record_from = self.matcher.last_front_number
             meta = {**self.layout, **self.config,
                     "sources": {name: status.label for name, status in self.status.items()}}
@@ -188,10 +266,12 @@ class Monitor:
                 images[name] = self.latest_frames.get(name) if seen is not None and now - seen < .8 else None
             sample = {"time": wall,
                       "cameras": {name: camera_view(frame) if frame else None for name, frame in images.items()}}
+            issues = self.readiness_issues(now)
             payload = {
                 "layout": self.layout, "sample": sample,
                 "history": [row for row in self.history if wall - 6 <= row["time"] <= wall],
-                "record_ready": self.front_is_live(now),
+                "record_ready": not issues,
+                "readiness_issues": issues,
                 "counts": {"received": self.received, "paired": self.paired, "missed": self.missed,
                            "pending": len(self.matcher.pending)},
                 "sources": {name: status.payload(now) for name, status in self.status.items()},
@@ -219,7 +299,11 @@ def _camera_capture_loop(name, serial, args, monitor, stop):
         try:
             if serial not in _camera_devices():
                 raise RuntimeError(f"未找到相机 {serial}，请检查连接或重新选择相机序列号")
-            camera = RealSenseCamera(CameraConfig(name, "realsense", serial, args.width, args.height, args.fps))
+            # 桌面采集器每路相机已是独立子进程且直接消费 camera.pipeline，必须关闭内部读帧线程避免双线程抢帧导致帧率腰斩
+            camera = RealSenseCamera(
+                CameraConfig(name, "realsense", serial, args.width, args.height, args.fps),
+                threaded=False,
+            )
             camera.connect()
             monitor.set_status(name, f"RealSense · {serial}")
             prev_number = None
@@ -429,16 +513,28 @@ def camera_devices(*, timeout=10):
 
 class CaptureSession:
     def __init__(self, store: EpisodeStore, cameras: dict[str, str], arms: dict[str, tuple[str, int, int | None]],
-                 *, mock: bool = False):
+                 *, mock: bool = False, require_targets: bool = False):
         args = CaptureSettings(mock=mock)
         self.stop = threading.Event()
         workers = []
         if mock:
-            self.monitor = Monitor(args, CAMERA_NAMES, ARM_NAMES, store)
+            req_targets = ARM_NAMES if require_targets else ()
+            self.monitor = Monitor(
+                args, CAMERA_NAMES, ARM_NAMES, store,
+                required_targets=req_targets, require_all_sources=require_targets,
+                hold_targets=True,
+            )
             workers.extend((mock_camera_worker, (name, args)) for name in CAMERA_NAMES)
             workers.extend((mock_can_worker, (name,)) for name in ARM_NAMES)
         else:
-            self.monitor = Monitor(args, tuple(cameras), tuple(arms), store)
+            configured_targets = tuple(name for name, (_, _, target) in arms.items() if target is not None)
+            # 正式模式强制要求左右双臂目标，绝不因漏选配置而回退为空集合；启用 hold_targets 适配主臂静止停发特性
+            req_targets = ARM_NAMES if require_targets else configured_targets
+            self.monitor = Monitor(
+                args, tuple(cameras), tuple(arms), store,
+                required_targets=req_targets, require_all_sources=require_targets,
+                hold_targets=True,
+            )
             self.monitor.layout["can_ids"] = {
                 name: ([TARGET_IDS[0] + target] if target is not None else []) + [JOINT_IDS[0] + feedback]
                 for name, (_, feedback, target) in arms.items()

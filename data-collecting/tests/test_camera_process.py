@@ -81,6 +81,38 @@ class CameraProcessTests(unittest.TestCase):
         camera.assert_not_called()
         self.assertIn('old', monitor.error)
 
+    def test_capture_loop_disables_internal_reader_thread(self):
+        stop = Event()
+
+        class Status:
+            def set_status(self, name, label, error=None):
+                pass
+
+            def add_frame(self, name, frame):
+                pass
+
+        class FakeCam:
+            class FakePipeline:
+                def try_wait_for_frames(self, timeout_ms):
+                    stop.set()
+                    return False, None
+
+            def __init__(self):
+                self.pipeline = self.FakePipeline()
+
+            def connect(self):
+                pass
+
+            def close(self):
+                pass
+
+        with patch('piperx_toolkit.capture._camera_devices', return_value={'s1': 'D435'}), \
+             patch('piperx_toolkit.capture.RealSenseCamera', return_value=FakeCam()) as camera:
+            _camera_capture_loop('front', 's1', CaptureSettings(), Status(), stop)
+
+        camera.assert_called_once()
+        self.assertIs(camera.call_args.kwargs.get('threaded'), False)
+
 
 if __name__ == '__main__':
     unittest.main()

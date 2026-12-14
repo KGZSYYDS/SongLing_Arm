@@ -1,0 +1,30 @@
+urdf:
+  path: ../../third_party/robonix/examples/piper_vitals/model/piper_with_gripper.urdf
+  root_link: base_link
+  model_name: songling_piper_vla
+
+robot:
+  id: songling_piper_vla
+  display_name: "SongLing Dual-Arm AgileX Piper Workstation"
+  family: manipulator
+  root_part: arm
+  components:
+    - id: arm
+      display_name: "AgileX Piper arm"
+      type: arm
+      urdf_link: base_link
+      components:
+        - id: gripper
+          display_name: "Parallel gripper"
+          type: gripper
+          urdf_link: gripper_base
+
+description:
+  summary: "Dual-arm AgileX Piper manipulation workstation on Jetson AGX Thor with local APXinf-robo VLA skill."
+  can_do:
+    - "Run closed-loop language-conditioned VLA manipulation via robonix/skill/piper_vla/run."
+    - "Support dry-run validation and safe cancellation through Executor."
+  cannot_do:
+    - "Navigate or move a mobile base (navigation services are intentionally disabled in this deployment)."
+  notes:
+    - "Physical actuation requires allow_execute=true in deployment config and execute=true on the run call."

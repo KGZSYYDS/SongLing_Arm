@@ -1,0 +1,6 @@
+# robonix/skill/piper_vla/run/cancel — 取消当前或指定 run_id 的异步 VLA 任务
+# 空 run_id 表示取消当前活跃任务
+string run_id
+---
+bool accepted
+string detail

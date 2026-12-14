@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import os
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass
@@ -27,6 +29,8 @@ class BimanualEpisodeData:
     end: int
     fps: float
     meta: dict[str, Any]
+    gripper_unit: str = "norm"
+    timestamps: np.ndarray | None = None
 
 
 def load_meta(meta: Any) -> dict[str, Any]:
@@ -93,6 +97,77 @@ def load_episode(
         end=end,
         fps=replay_fps,
         meta=cfg,
+        gripper_unit="norm",
+    )
+
+
+def load_sqlite_episode(
+    path: str,
+    *,
+    source: str = "targets",
+    fps: float | None = None,
+    max_frames: int | None = None,
+) -> BimanualEpisodeData:
+    """从桌面采集器 SQLite 读取双臂 targets 或 arms 反馈轨迹，并转换为 rad / meter。"""
+    if source not in {"targets", "feedback"}:
+        raise ValueError(f"Unsupported sqlite action source: {source}")
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(resolved)
+
+    with closing(sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True)) as db:
+        integrity = db.execute("PRAGMA integrity_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            raise ValueError(f"SQLite integrity_check failed: {integrity}")
+        meta_row = db.execute("SELECT value FROM metadata").fetchone()
+        meta = json.loads(meta_row[0]) if meta_row else {}
+        rows = db.execute("SELECT idx, timestamp, value FROM samples ORDER BY idx").fetchall()
+    if not rows:
+        raise ValueError(f"Empty SQLite episode: {resolved}")
+    if max_frames is not None:
+        rows = rows[: max(0, max_frames)]
+
+    field_key = "targets" if source == "targets" else "arms"
+    left_list: list[np.ndarray] = []
+    right_list: list[np.ndarray] = []
+    stamps: list[float] = []
+    for idx, ts, payload in rows:
+        sample = json.loads(payload)
+        block = sample.get(field_key, {})
+        sides: dict[str, np.ndarray] = {}
+        for side in ("left", "right"):
+            arm = block.get(side)
+            if not isinstance(arm, dict):
+                raise ValueError(f"Frame {idx} missing {field_key}.{side}")
+            if arm.get("gripper_unit") != "mm":
+                raise ValueError(f"Frame {idx} {field_key}.{side} gripper_unit={arm.get('gripper_unit')!r} != 'mm'")
+            axes = np.asarray(arm.get("axes", []), dtype=np.float64)
+            if axes.shape != (7,) or not np.isfinite(axes).all():
+                raise ValueError(f"Frame {idx} {field_key}.{side} has invalid axes: {axes}")
+            vec = np.empty(7, dtype=np.float32)
+            vec[:6] = np.deg2rad(axes[:6])
+            vec[6] = axes[6] / 1000.0
+            sides[side] = vec
+        left_list.append(sides["left"])
+        right_list.append(sides["right"])
+        stamps.append(float(ts))
+
+    stamps_arr = np.asarray(stamps, dtype=np.float64)
+    dt = np.diff(stamps_arr)
+    if not np.isfinite(stamps_arr).all() or (len(dt) > 0 and not (dt > 0).all()):
+        raise ValueError(f"Non-monotonic or invalid timestamps in SQLite episode: {resolved}")
+    observed_fps = float(1.0 / np.median(dt)) if len(dt) > 0 else float(meta.get("fps", 30.0))
+    replay_fps = float(fps if fps is not None else observed_fps)
+    return BimanualEpisodeData(
+        left_actions=np.stack(left_list),
+        right_actions=np.stack(right_list),
+        start=0,
+        end=len(left_list),
+        fps=replay_fps,
+        meta={**meta, "sqlite_source": source},
+        gripper_unit="meter",
+        # 若显式传了 --fps，则使用固定 dt 覆盖原始时间戳调度
+        timestamps=None if fps is not None else stamps_arr,
     )
 
 
@@ -130,9 +205,16 @@ def print_summary(ep: BimanualEpisodeData, left_key: str, right_key: str) -> Non
         print(f"Dataset meta: {ep.meta}")
 
 
-def clipped_target(current: np.ndarray, target: np.ndarray, max_joint_delta_rad: float | None) -> np.ndarray:
+def clipped_target(
+    current: np.ndarray,
+    target: np.ndarray,
+    max_joint_delta_rad: float | None,
+    *,
+    gripper_unit: str = "norm",
+) -> np.ndarray:
     out = np.asarray(target, dtype=np.float32).copy()
-    out[6] = float(np.clip(out[6], 0.0, 1.0))
+    grip_max = 0.08 if gripper_unit == "meter" else 1.0
+    out[6] = float(np.clip(out[6], 0.0, grip_max))
     if max_joint_delta_rad is None or max_joint_delta_rad <= 0:
         return out
     current = np.asarray(current, dtype=np.float32).reshape(7)
@@ -154,6 +236,8 @@ def approach_start(
     max_joint_delta_rad: float,
     tolerance_rad: float,
     timeout_s: float,
+    *,
+    gripper_unit: str = "norm",
 ) -> None:
     t0 = time.monotonic()
     dt = 1.0 / max(hz, 1e-6)
@@ -171,8 +255,8 @@ def approach_start(
                 f"left_err={left_err:.4f} rad, right_err={right_err:.4f} rad."
             )
 
-        left_step = clipped_target(left_current, left_target, max_joint_delta_rad)
-        right_step = clipped_target(right_current, right_target, max_joint_delta_rad)
+        left_step = clipped_target(left_current, left_target, max_joint_delta_rad, gripper_unit=gripper_unit)
+        right_step = clipped_target(right_current, right_target, max_joint_delta_rad, gripper_unit=gripper_unit)
         left_arm.send_joint_target(left_step)
         right_arm.send_joint_target(right_step)
         sleep_s = dt - (time.monotonic() - loop_t)
@@ -180,7 +264,7 @@ def approach_start(
             time.sleep(sleep_s)
 
 
-def make_arm(name: str, can_name: str, args: argparse.Namespace) -> PiperArm:
+def make_arm(name: str, can_name: str, args: argparse.Namespace, *, gripper_unit: str = "norm") -> PiperArm:
     return PiperArm(
         PiperArmConfig(
             name=name,
@@ -189,13 +273,14 @@ def make_arm(name: str, can_name: str, args: argparse.Namespace) -> PiperArm:
             enable_on_connect=False,
             speed_ratio=args.speed_ratio,
             high_follow=not args.no_high_follow,
+            gripper_unit=gripper_unit,
         )
     )
 
 
 def replay(args: argparse.Namespace, ep: BimanualEpisodeData) -> None:
-    left_arm = make_arm("left", args.left_can, args)
-    right_arm = make_arm("right", args.right_can, args)
+    left_arm = make_arm("left", args.left_can, args, gripper_unit=ep.gripper_unit)
+    right_arm = make_arm("right", args.right_can, args, gripper_unit=ep.gripper_unit)
     left_arm.connect()
     try:
         right_arm.connect()
@@ -236,18 +321,25 @@ def replay(args: argparse.Namespace, ep: BimanualEpisodeData) -> None:
                     max_joint_delta_rad=args.approach_max_joint_delta_rad,
                     tolerance_rad=args.start_tolerance_rad,
                     timeout_s=args.approach_timeout_s,
+                    gripper_unit=ep.gripper_unit,
                 )
 
             print("Replaying bimanual episode...")
-            dt = 1.0 / max(ep.fps, 1e-6)
+            speed = max(float(getattr(args, "speed", 1.0)), 1e-3)
+            dt = (1.0 / max(ep.fps, 1e-6)) / speed
             sent = 0
             t0 = time.monotonic()
             for idx, (raw_left, raw_right) in enumerate(zip(ep.left_actions, ep.right_actions, strict=True)):
+                if ep.timestamps is not None and len(ep.timestamps) == len(ep.left_actions):
+                    target_elapsed = float(ep.timestamps[idx] - ep.timestamps[0]) / speed
+                    wait_s = target_elapsed - (time.monotonic() - t0)
+                    if wait_s > 0:
+                        time.sleep(wait_s)
                 loop_t = time.monotonic()
                 left_current = left_arm.read_state().joint_pos
                 right_current = right_arm.read_state().joint_pos
-                left_target = clipped_target(left_current, raw_left, args.max_joint_delta_rad)
-                right_target = clipped_target(right_current, raw_right, args.max_joint_delta_rad)
+                left_target = clipped_target(left_current, raw_left, args.max_joint_delta_rad, gripper_unit=ep.gripper_unit)
+                right_target = clipped_target(right_current, raw_right, args.max_joint_delta_rad, gripper_unit=ep.gripper_unit)
                 left_arm.send_joint_target(left_target)
                 right_arm.send_joint_target(right_target)
                 sent += 1
@@ -259,9 +351,10 @@ def replay(args: argparse.Namespace, ep: BimanualEpisodeData) -> None:
                         f"left_err_before_send={left_err:.4f} rad "
                         f"right_err_before_send={right_err:.4f} rad"
                     )
-                sleep_s = dt - (time.monotonic() - loop_t)
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
+                if ep.timestamps is None:
+                    sleep_s = dt - (time.monotonic() - loop_t)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
 
             elapsed = time.monotonic() - t0
             left_final = left_arm.read_state().joint_pos
@@ -279,8 +372,12 @@ def replay(args: argparse.Namespace, ep: BimanualEpisodeData) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Replay one bimanual PiperX Zarr episode as synchronized joint targets.")
-    parser.add_argument("--zarr", "-i", required=True, help="Path to a PiperX bimanual Zarr dataset.")
+    parser = argparse.ArgumentParser(description="Replay one bimanual PiperX Zarr or SQLite episode as synchronized joint targets.")
+    src_group = parser.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--zarr", "-i", default=None, help="Path to a PiperX bimanual Zarr dataset.")
+    src_group.add_argument("--sqlite", default=None, help="Path to a desktop collector episode-*.sqlite3 file.")
+    parser.add_argument("--sqlite-source", default="targets", choices=["targets", "feedback"], help="SQLite action source (default: targets).")
+    parser.add_argument("--speed", type=float, default=1.0, help="Time scaling speed multiplier (e.g. 0.25 for 1/4 speed replay).")
     parser.add_argument("--episode", type=int, default=0)
     parser.add_argument("--left-key", default="action_left")
     parser.add_argument("--right-key", default="action_right")
@@ -305,11 +402,18 @@ def main() -> None:
     args = parser.parse_args()
     setup_logging()
 
-    if not os.path.exists(args.zarr):
-        raise FileNotFoundError(args.zarr)
+    if args.sqlite is not None:
+        ep = load_sqlite_episode(args.sqlite, source=args.sqlite_source, fps=args.fps, max_frames=args.max_frames)
+        left_label = f"sqlite:{args.sqlite_source}.left"
+        right_label = f"sqlite:{args.sqlite_source}.right"
+    else:
+        if not os.path.exists(args.zarr):
+            raise FileNotFoundError(args.zarr)
+        ep = load_episode(args.zarr, args.episode, args.left_key, args.right_key, args.fps, args.max_frames)
+        left_label = args.left_key
+        right_label = args.right_key
 
-    ep = load_episode(args.zarr, args.episode, args.left_key, args.right_key, args.fps, args.max_frames)
-    print_summary(ep, args.left_key, args.right_key)
+    print_summary(ep, left_label, right_label)
     if len(ep.left_actions) == 0:
         return
     if not args.execute:

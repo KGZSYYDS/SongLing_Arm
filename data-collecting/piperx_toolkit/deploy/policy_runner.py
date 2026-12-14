@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,15 +148,20 @@ class BimanualActionSmoother:
         previous: np.ndarray | None,
     ) -> np.ndarray:
         target = np.asarray(target, dtype=np.float32).copy()
-        target[6] = _clip_gripper(target[6], self.gripper_min, self.gripper_max)
         current = np.asarray(current_obs[f"{side}_joint_pos"], dtype=np.float32)
+        # 先对 6 个关节做 EMA，再执行最终步长硬限幅，确保任何情况下都不会因 EMA 突破 max_joint_delta_rad；
+        # 夹爪不经过关节 EMA，仅执行独立速率和物理范围限幅以保持清晰开合时序。
+        if previous is not None and 0.0 < self.lowpass_alpha < 1.0:
+            prev_arr = np.asarray(previous, dtype=np.float32)
+            target[:6] = (self.lowpass_alpha * target[:6] + (1.0 - self.lowpass_alpha) * prev_arr[:6]).astype(np.float32)
         if self.max_joint_delta_rad > 0:
             delta = np.clip(target[:6] - current[:6], -self.max_joint_delta_rad, self.max_joint_delta_rad)
             target[:6] = current[:6] + delta
+        target[6] = _clip_gripper(target[6], self.gripper_min, self.gripper_max)
         if self.max_gripper_delta > 0:
             gripper_delta = float(np.clip(target[6] - current[6], -self.max_gripper_delta, self.max_gripper_delta))
             target[6] = _clip_gripper(current[6] + gripper_delta, self.gripper_min, self.gripper_max)
-        return _lowpass(target, previous, self.lowpass_alpha)
+        return target
 
     def _smooth_absolute_eef(
         self,
@@ -198,7 +204,7 @@ class PolicyRunner:
         env,
         policy: Any | Callable[[dict[str, np.ndarray], np.ndarray], np.ndarray],
         action_mode: str = "absolute_joint",
-        hz: float = 20.0,
+        hz: float = 30.0,
         guard_motion_mode: bool = True,
         limiter: ActionLimiter | None = None,
         smoother: BimanualActionSmoother | None = None,
@@ -206,10 +212,12 @@ class PolicyRunner:
         execute: bool = True,
         print_every: int = 0,
     ):
+        if not math.isfinite(hz) or hz <= 0.0:
+            raise ValueError(f"hz must be positive and finite, got {hz!r}")
         self.env = env
         self.policy = policy
         self.action_mode = action_mode
-        self.hz = hz
+        self.hz = float(hz)
         self.guard_motion_mode = guard_motion_mode
         if smoother is not None:
             self.smoother = smoother
@@ -225,6 +233,7 @@ class PolicyRunner:
             self.smoother = None
         self.execute = execute
         self.print_every = print_every
+        self.overrun_count = 0
 
     def run(self, max_steps: int | None = None) -> None:
         if self.execute and self.guard_motion_mode:
@@ -232,17 +241,31 @@ class PolicyRunner:
         dt = 1.0 / self.hz
         previous_action: dict[str, np.ndarray | None] | None = None
         step = 0
-        obs = _read_observation(self.env, include_camera=True)
+        self.overrun_count = 0
+        next_tick = time.monotonic()
         try:
             while max_steps is None or step < max_steps:
-                t0 = time.monotonic()
+                need_cam = bool(self.policy.needs_images()) if hasattr(self.policy, "needs_images") else True
+                if not need_cam and self.execute and hasattr(self.env, "check_cameras_healthy"):
+                    self.env.check_cameras_healthy()
+                obs = _read_observation(self.env, include_camera=need_cam)
+                if self.execute and self.guard_motion_mode and hasattr(self.env, "guard_can_accept_motion"):
+                    self.env.guard_can_accept_motion()
                 state = default_state(obs)
                 images = default_images(obs)
                 raw_action = predict_with_policy(self.policy, images, state)
                 action = split_bimanual_action(raw_action)
+                # 先对原始预测动作执行 14 维有限性与安全限位预检，绝不让平滑器裁剪掩盖模型的严重越界输出
+                if hasattr(self.env, "validate_action"):
+                    self.env.validate_action(action, action_mode=self.action_mode)
                 if self.smoother is not None:
                     action = self.smoother.filter(action, obs, previous_action)
                 if self.execute:
+                    # 推理返回后、真机下发前再次复查机械臂模式/错误状态与相机健康，封堵推理窗口内的状态变化
+                    if self.guard_motion_mode and hasattr(self.env, "guard_can_accept_motion"):
+                        self.env.guard_can_accept_motion()
+                    if hasattr(self.env, "check_cameras_healthy"):
+                        self.env.check_cameras_healthy()
                     self.env.step(action, action_mode=self.action_mode, return_observation=False)
                 if self.print_every > 0 and (step == 0 or (step + 1) % self.print_every == 0):
                     left = action["left"]
@@ -254,11 +277,14 @@ class PolicyRunner:
                     )
                 previous_action = action
                 step += 1
-                sleep_s = dt - (time.monotonic() - t0)
-                if sleep_s > 0:
+                next_tick += dt
+                now = time.monotonic()
+                sleep_s = next_tick - now
+                if sleep_s > 0.0:
                     time.sleep(sleep_s)
-                if max_steps is None or step < max_steps:
-                    need_cam = bool(self.policy.needs_images()) if hasattr(self.policy, "needs_images") else True
-                    obs = _read_observation(self.env, include_camera=need_cam)
+                else:
+                    self.overrun_count += 1
+                    # 超期后将节拍锚点重置到当前时间，避免之后为了“追账”连发积压步数
+                    next_tick = now
         except KeyboardInterrupt:
             return

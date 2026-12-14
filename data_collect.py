@@ -17,7 +17,7 @@ def main():
         messagebox.showerror("PiPER 数据采集", str(error))
         return 1
 
-    return run_collector()
+    return run_collector(sys.argv[1:])
 
 
 if __name__ == "__main__":

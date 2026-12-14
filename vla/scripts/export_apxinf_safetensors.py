@@ -281,6 +281,18 @@ def convert_checkpoint(
         out[f"{name}.weight"] = _to_tensor(flat[f"{name}.kernel"].T, dtype=torch.float32)
         out[f"{name}.bias"] = _to_tensor(flat[f"{name}.bias"], dtype=torch.float32)
 
+    # 先校验 norm_stats.json 与 tokenizer 完备且唯一，再写入任何输出文件，防止产生“新权重配旧统计”
+    src_norm = checkpoint_dir / "assets" / "piper" / "norm_stats.json"
+    if not src_norm.is_file():
+        candidates = sorted((checkpoint_dir / "assets").rglob("norm_stats.json"))
+        if not candidates:
+            raise FileNotFoundError(f"未找到 norm_stats.json: {checkpoint_dir / 'assets'}")
+        if len(candidates) > 1:
+            raise ValueError(f"发现多份 norm_stats.json，无法确定归属: {[str(p) for p in candidates]}")
+        src_norm = candidates[0]
+    if not tokenizer_path.is_file():
+        raise FileNotFoundError(f"未找到 tokenizer: {tokenizer_path}")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     safetensors_path = output_dir / "model.safetensors"
     print(f"[4/4] 写入 {len(out)} 个张量到 {safetensors_path} ...", flush=True)
@@ -289,6 +301,7 @@ def convert_checkpoint(
     # 写入 APXinf 原生 config.json（用 model_type="pi05" 让 AutoPolicy 自动识别且保持原生扁平目录）
     apx_cfg = {
         "model_type": "pi05",
+        "source_config": str(config_name),
         "action_dim": int(model_cfg.action_dim),
         "action_horizon": int(model_cfg.action_horizon),
         "max_token_len": int(model_cfg.max_token_len),
@@ -301,20 +314,9 @@ def convert_checkpoint(
     }
     (output_dir / "config.json").write_text(json.dumps(apx_cfg, indent=2) + "\n", encoding="utf-8")
 
-    # 拷贝归一化统计量（同时放根目录与 assets/piper/）
-    src_norm = checkpoint_dir / "assets" / "piper" / "norm_stats.json"
-    if not src_norm.is_file():
-        candidates = list((checkpoint_dir / "assets").rglob("norm_stats.json"))
-        if not candidates:
-            raise FileNotFoundError(f"未找到 norm_stats.json: {checkpoint_dir / 'assets'}")
-        src_norm = candidates[0]
     shutil.copy2(src_norm, output_dir / "norm_stats.json")
     (output_dir / "assets" / "piper").mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_norm, output_dir / "assets" / "piper" / "norm_stats.json")
-
-    # 拷贝 tokenizer
-    if not tokenizer_path.is_file():
-        raise FileNotFoundError(f"未找到 tokenizer: {tokenizer_path}")
     shutil.copy2(tokenizer_path, output_dir / "paligemma_tokenizer.model")
 
     size_gb = safetensors_path.stat().st_size / (1024**3)

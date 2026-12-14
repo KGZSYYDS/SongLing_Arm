@@ -41,13 +41,16 @@ def env_config_from_mapping(mapping: dict[str, Any], backend: str | None = None,
     for name, cfg in camera_map.items():
         base = cameras.get(name, CameraConfig(name=name, backend=cam_backend))
         if isinstance(cfg, dict):
+            # 若调用方显式指定 camera_backend（例如 --camera-backend mock），优先遵循调用方覆盖，避免误开 RealSense
+            resolved_backend = camera_backend if camera_backend is not None else cfg.get("backend", base.backend)
             cameras[name] = CameraConfig(
                 name=name,
-                backend=cfg.get("backend", base.backend),
+                backend=resolved_backend,
                 device=cfg.get("device", base.device),
                 width=int(cfg.get("width", base.width)),
                 height=int(cfg.get("height", base.height)),
                 fps=int(cfg.get("fps", base.fps)),
+                max_frame_age_s=float(cfg.get("max_frame_age_s", base.max_frame_age_s)),
             )
     return DualPiperXEnvConfig(
         left_can=arm.get("left_can", mapping.get("left_can", "can0")),

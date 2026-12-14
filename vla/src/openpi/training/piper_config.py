@@ -16,6 +16,10 @@ def robot_transforms(model_config):
 
 def get_configs():
     dataset = os.environ.get('PIPER_DATASET', str(ROOT/'data/piper_smoke'))
+    task_id = os.environ.get('PIPER_TASK_ID', '').strip()
+    # 按任务 ID 隔离归一化统计与 checkpoint 目录，杜绝不同任务互相覆盖 norm_stats.json
+    assets_base = ROOT/'assets'/task_id if task_id else ROOT/'assets'
+    checkpoint_base = ROOT/'checkpoints'/task_id if task_id else ROOT/'checkpoints'
     data = C.SimpleDataConfig(repo_id='piper_sqlite:' + dataset,
                               assets=C.AssetsConfig(asset_id='piper'),
                               data_transforms=robot_transforms)
@@ -30,7 +34,7 @@ def get_configs():
             name='pi05_piper_full', exp_name='piper_full',
             model=Pi0Config(pi05=True), data=data,
             weight_loader=loader,
-            assets_base_dir=str(ROOT/'assets'), checkpoint_base_dir=str(ROOT/'checkpoints'),
+            assets_base_dir=str(assets_base), checkpoint_base_dir=str(checkpoint_base),
             batch_size=1, num_workers=0, num_train_steps=30000, wandb_enabled=False,
             # Default freeze_filter=Nothing: full parameter fine tuning.
         ),
@@ -40,7 +44,7 @@ def get_configs():
             weight_loader=loader,
             freeze_filter=lora_model.get_freeze_filter(),
             ema_decay=None,
-            assets_base_dir=str(ROOT/'assets'), checkpoint_base_dir=str(ROOT/'checkpoints'),
+            assets_base_dir=str(assets_base), checkpoint_base_dir=str(checkpoint_base),
             batch_size=1, num_workers=0, num_train_steps=30000, wandb_enabled=False,
         ),
     ]

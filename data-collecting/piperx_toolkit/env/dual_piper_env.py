@@ -76,10 +76,35 @@ class DualPiperXEnv:
     def connect(self) -> None:
         if self._connected:
             return
-        self.left_arm.connect()
-        self.right_arm.connect()
-        self.cameras.connect()
-        self._connected = True
+        self._closed = False
+        try:
+            self.left_arm.connect()
+            self.right_arm.connect()
+            self.cameras.connect()
+            self._connected = True
+        except Exception:
+            self.close()
+            raise
+
+    def enable_arms(self) -> None:
+        """显式依次使能双臂并确认均成功；任一失败立即安全停机并抛错。"""
+        self.left_arm.enable_or_raise()
+        try:
+            self.right_arm.enable_or_raise()
+        except Exception:
+            self.left_arm.safe_stop()
+            raise
+
+    def safe_stop(self) -> None:
+        """分臂独立保护的安全停机，避免一侧异常阻断另一侧停稳。"""
+        for side, arm in (("left", self.left_arm), ("right", self.right_arm)):
+            try:
+                arm.safe_stop()
+            except Exception:
+                logger.exception("Failed safe_stop on %s arm", side)
+
+    def check_cameras_healthy(self, *, max_age_s: float | None = None) -> None:
+        self.cameras.health_check(max_age_s=max_age_s)
 
     def close(self) -> None:
         if self._closed:
@@ -87,10 +112,14 @@ class DualPiperXEnv:
         self._closed = True
         try:
             self.cameras.close()
-        finally:
-            self.left_arm.disconnect()
-            self.right_arm.disconnect()
-            self._connected = False
+        except Exception:
+            logger.exception("Failed closing cameras during DualPiperXEnv.close()")
+        for side, arm in (("left", self.left_arm), ("right", self.right_arm)):
+            try:
+                arm.disconnect()
+            except Exception:
+                logger.exception("Failed disconnecting %s arm during DualPiperXEnv.close()", side)
+        self._connected = False
 
     def set_teaching_input_role(self) -> None:
         self.left_arm.set_teaching_input_role()
@@ -133,6 +162,34 @@ class DualPiperXEnv:
     def reset(self) -> dict[str, np.ndarray]:
         return self.get_observation()
 
+    def validate_action(
+        self,
+        action: DualArmAction | dict,
+        action_mode: ActionMode | str = "absolute_joint",
+    ) -> dict[str, np.ndarray | None]:
+        """公开的双臂 14 维联合预检入口（应在进入平滑器之前和下发之前分别调用，避免平滑器遮盖原始越界）。"""
+        mode = self._normalize_action_mode(action_mode)
+        return self._validate_action_for_mode(self._validate_action(action), mode)
+
+    def _validate_action_for_mode(
+        self,
+        action: dict[str, np.ndarray | None],
+        action_mode: ActionMode,
+    ) -> dict[str, np.ndarray | None]:
+        """在下发任何一侧命令之前，先对双臂 14 维做统一合法性预检（独立于平滑器），杜绝单臂部分执行。"""
+        checked: dict[str, np.ndarray | None] = {"left": None, "right": None}
+        for side, arm in (("left", self.left_arm), ("right", self.right_arm)):
+            arr = action[side]
+            if arr is None:
+                continue
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"{side} action contains NaN/Inf: {arr.tolist()}")
+            if action_mode == "absolute_joint":
+                checked[side] = arm.validate_joint_target(arr)
+            else:
+                checked[side] = arm.validate_eef_target(arr)
+        return checked
+
     def step(
         self,
         action: DualArmAction,
@@ -140,7 +197,7 @@ class DualPiperXEnv:
         return_observation: bool = True,
     ) -> dict[str, np.ndarray] | None:
         action_mode = self._normalize_action_mode(action_mode)
-        normalized = self._validate_action(action)
+        normalized = self._validate_action_for_mode(self._validate_action(action), action_mode)
 
         if action_mode == "absolute_joint":
             self._apply_absolute_joint(normalized)

@@ -18,6 +18,13 @@ else
     uv pip install -e .
     training_python="$PWD/.venv/bin/python"
 fi
-"$training_python" scripts/prepare_data.py
+: "${PIPER_DATASET:?必须通过 PIPER_DATASET 指定已冻结准备好的训练数据集目录}"
+if [[ "${RUN_PREPARE:-0}" == "1" ]]; then
+    "$training_python" scripts/prepare_data.py
+fi
+if [[ ! -f "$PIPER_DATASET/manifest.json" ]]; then
+    echo "错误: 未找到 $PIPER_DATASET/manifest.json，请先运行 scripts/prepare_data.py 准备新任务数据（禁止默认混入旧数据）" >&2
+    exit 1
+fi
 "$training_python" scripts/fetch_pretrained.py
 "$training_python" scripts/train_piper.py "$train_config" "$@"

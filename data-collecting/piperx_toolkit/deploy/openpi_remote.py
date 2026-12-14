@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import inspect
+import math
 import os
-from typing import Any, Literal
+import time
+from typing import Any, Callable, Literal
 
 import numpy as np
 
 OpenPIObservationFormat = Literal["aloha", "piperx"]
+REQUIRED_CAMERA_NAMES = ("front", "left_wrist", "right_wrist")
 
 
 def _as_hwc_uint8(image: np.ndarray, resize: int = 224) -> np.ndarray:
@@ -37,7 +41,18 @@ def _env_int(*names: str) -> int | None:
     return None
 
 
-def _aloha_images(images: dict[str, np.ndarray], resize: int = 224) -> dict[str, np.ndarray]:
+def _aloha_images(
+    images: dict[str, np.ndarray],
+    resize: int = 224,
+    *,
+    require_all_cameras: bool = False,
+) -> dict[str, np.ndarray]:
+    if require_all_cameras:
+        missing = [cam for cam in REQUIRED_CAMERA_NAMES if cam not in images or images[cam] is None]
+        if missing:
+            raise ValueError(
+                f"实机推理缺少必需相机画面 {missing}，拒绝静默补黑图送入模型！"
+            )
     front = _as_hwc_uint8(images["front"], resize=resize) if "front" in images else _black_hwc(resize)
     left_wrist = (
         _as_hwc_uint8(images["left_wrist"], resize=resize) if "left_wrist" in images else _black_hwc(resize)
@@ -54,7 +69,18 @@ def _aloha_images(images: dict[str, np.ndarray], resize: int = 224) -> dict[str,
     }
 
 
-def _piperx_observation_images(images: dict[str, np.ndarray], resize: int = 224) -> dict[str, np.ndarray]:
+def _piperx_observation_images(
+    images: dict[str, np.ndarray],
+    resize: int = 224,
+    *,
+    require_all_cameras: bool = False,
+) -> dict[str, np.ndarray]:
+    if require_all_cameras:
+        missing = [cam for cam in REQUIRED_CAMERA_NAMES if cam not in images or images[cam] is None]
+        if missing:
+            raise ValueError(
+                f"实机推理缺少必需相机画面 {missing}，拒绝静默补黑图送入模型！"
+            )
     out: dict[str, np.ndarray] = {}
     aliases = {
         "front": ("observation.images.front", "observation/image"),
@@ -83,8 +109,14 @@ class OpenPIRemotePolicy:
         chunk_size: int | None = None,
         exec_chunk_size: int | None = None,
         async_prefetch: bool = False,
-        prefetch_lead_steps: int = 12,
+        prefetch_lead_steps: int = 6,
         blend_steps: int = 4,
+        infer_timeout_s: float = 5.0,
+        connect_timeout_s: float | None = 15.0,
+        control_hz: float = 30.0,
+        require_all_cameras: bool = False,
+        gripper_indices: tuple[int, ...] = (6, 13),
+        action_validator: Callable[[np.ndarray], None] | None = None,
     ):
         from openpi_client import websocket_client_policy
 
@@ -100,22 +132,50 @@ class OpenPIRemotePolicy:
             exec_chunk_size = _env_int("PIPERX_OPENPI_EXEC_CHUNK_SIZE", "PIPERX_EXEC_CHUNK_SIZE")
         if exec_chunk_size is not None and exec_chunk_size < 1:
             raise ValueError(f"exec_chunk_size must be >= 1, got {exec_chunk_size}")
+        if chunk_size is not None and exec_chunk_size is not None and exec_chunk_size > chunk_size:
+            raise ValueError(
+                f"exec_chunk_size ({exec_chunk_size}) must be <= chunk_size ({chunk_size})"
+            )
         if prefetch_lead_steps < 1:
             raise ValueError(f"prefetch_lead_steps must be >= 1, got {prefetch_lead_steps}")
         if blend_steps < 0:
             raise ValueError(f"blend_steps must be >= 0, got {blend_steps}")
+        if not math.isfinite(infer_timeout_s) or infer_timeout_s <= 0:
+            raise ValueError(f"infer_timeout_s must be positive and finite, got {infer_timeout_s}")
+        if not math.isfinite(control_hz) or control_hz <= 0:
+            raise ValueError(f"control_hz must be positive and finite, got {control_hz}")
         self.chunk_size = chunk_size
         self.exec_chunk_size = exec_chunk_size
         self.async_prefetch = bool(async_prefetch)
         self.prefetch_lead_steps = int(prefetch_lead_steps)
         self.blend_steps = int(blend_steps)
-        self.client = websocket_client_policy.WebsocketClientPolicy(host=host, port=port, api_key=api_key)
+        self.infer_timeout_s = float(infer_timeout_s)
+        self.control_hz = float(control_hz)
+        self.require_all_cameras = bool(require_all_cameras)
+        self.gripper_indices = tuple(int(idx) for idx in gripper_indices)
+        self.action_validator = action_validator
+        ws_cls = websocket_client_policy.WebsocketClientPolicy
+        ws_params = inspect.signature(ws_cls.__init__).parameters
+        ws_kwargs: dict[str, Any] = {"host": host, "port": port, "api_key": api_key}
+        if "open_timeout" in ws_params:
+            ws_kwargs["open_timeout"] = min(10.0, self.infer_timeout_s * 2.0)
+        if "recv_timeout" in ws_params:
+            ws_kwargs["recv_timeout"] = self.infer_timeout_s
+        if "connect_timeout_s" in ws_params:
+            ws_kwargs["connect_timeout_s"] = connect_timeout_s
+        self.client = ws_cls(**ws_kwargs)
+        infer_params = inspect.signature(self.client.infer).parameters
+        self._client_infer_accepts_timeout = (
+            "timeout" in infer_params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in infer_params.values())
+        )
         self.action_queue: deque[np.ndarray] = deque()
         self.last_predict_source = "policy"
         self._step_index = 0
         self._next_prefetch_step = 0
         self._pending_future: Future[list[np.ndarray]] | None = None
         self._pending_submit_step = 0
+        self._pending_submit_monotonic = 0.0
         self._executor: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="openpi-prefetch")
             if self.async_prefetch
@@ -127,17 +187,30 @@ class OpenPIRemotePolicy:
             return self.client.get_server_metadata()
         return {}
 
+    def _close_client_transport(self) -> None:
+        client = getattr(self, "client", None)
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                pass
+
     def close(self) -> None:
         self._pending_future = None
+        self._close_client_transport()
         if self._executor is not None:
             self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
 
     def reset(self) -> None:
         self.action_queue.clear()
+        if self._pending_future is not None and not self._pending_future.done():
+            # 存在在途请求时必须中止底层连接，防止旧请求的回包污染下次 reset 后的通信
+            self._close_client_transport()
         self._pending_future = None
         self._step_index = 0
         self._next_prefetch_step = 0
+        self._pending_submit_monotonic = 0.0
         if hasattr(self.client, "reset"):
             self.client.reset()
 
@@ -151,19 +224,26 @@ class OpenPIRemotePolicy:
 
     def make_observation(self, images: dict[str, np.ndarray], state: np.ndarray) -> dict[str, Any]:
         state = np.asarray(state, dtype=np.float32).reshape(-1)
+        if not np.all(np.isfinite(state)):
+            raise ValueError(f"Policy observation state contains NaN/Inf: {state.tolist()}")
+        clean_prompt = self.prompt.strip() if isinstance(self.prompt, str) else ""
+        require_all = bool(getattr(self, "require_all_cameras", False))
         if self.observation_format == "aloha":
-            return {
-                "state": state,
-                "images": _aloha_images(images, resize=self.resize),
-                "prompt": self.prompt,
-            }
-        if self.observation_format == "piperx":
             obs: dict[str, Any] = {
+                "state": state,
+                "images": _aloha_images(images, resize=self.resize, require_all_cameras=require_all),
+            }
+            if clean_prompt:
+                obs["prompt"] = clean_prompt
+            return obs
+        if self.observation_format == "piperx":
+            obs = {
                 "observation.state": state,
                 "observation/state": state,
-                "prompt": self.prompt,
             }
-            obs.update(_piperx_observation_images(images, resize=self.resize))
+            if clean_prompt:
+                obs["prompt"] = clean_prompt
+            obs.update(_piperx_observation_images(images, resize=self.resize, require_all_cameras=require_all))
             return obs
         raise ValueError(f"Unsupported OpenPI observation format: {self.observation_format}")
 
@@ -184,7 +264,14 @@ class OpenPIRemotePolicy:
             if arr.shape[-1] < self.action_dim:
                 raise ValueError(f"OpenPI action dim {arr.shape[-1]} is smaller than requested {self.action_dim}")
             arr = arr[:, : self.action_dim]
-        return [row.astype(np.float32).copy() for row in arr]
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("OpenPI server returned non-finite (NaN/Inf) actions")
+        validator = getattr(self, "action_validator", None)
+        rows = [row.astype(np.float32).copy() for row in arr]
+        if callable(validator):
+            for row in rows:
+                validator(row)
+        return rows
 
     def _enqueue_actions(self, actions: list[np.ndarray]) -> np.ndarray:
         if not actions:
@@ -206,8 +293,13 @@ class OpenPIRemotePolicy:
             target = min(target, self.exec_chunk_size)
         return max(1, target - self.prefetch_lead_steps)
 
+    def _call_client_infer(self, obs: dict[str, Any]) -> Any:
+        if getattr(self, "_client_infer_accepts_timeout", False):
+            return self.client.infer(obs, timeout=self.infer_timeout_s)
+        return self.client.infer(obs)
+
     def _infer_in_worker(self, images: dict[str, np.ndarray], state: np.ndarray) -> list[np.ndarray]:
-        response = self.client.infer(self.make_observation(images, state))
+        response = self._call_client_infer(self.make_observation(images, state))
         actions = self._split_actions(response)
         if not actions:
             raise ValueError("OpenPI server returned no actions")
@@ -217,29 +309,97 @@ class OpenPIRemotePolicy:
             raise ValueError("No actions left after chunk truncation")
         return actions
 
+    def _wait_future_with_budget(
+        self,
+        fut: Future[list[np.ndarray]],
+        *,
+        submit_monotonic: float,
+    ) -> list[np.ndarray]:
+        elapsed_wall = time.monotonic() - submit_monotonic
+        if elapsed_wall > self.infer_timeout_s:
+            self._close_client_transport()
+            raise TimeoutError(
+                f"Async inference exceeded total timeout budget ({elapsed_wall:.3f}s > {self.infer_timeout_s:.3f}s)"
+            )
+        remaining = self.infer_timeout_s - elapsed_wall
+        try:
+            return fut.result(timeout=max(0.001, remaining))
+        except FuturesTimeoutError as exc:
+            self._close_client_transport()
+            raise TimeoutError(
+                f"Async inference timed out after {time.monotonic() - submit_monotonic:.3f}s "
+                f"(limit={self.infer_timeout_s:.3f}s)"
+            ) from exc
+        except Exception:
+            self._close_client_transport()
+            raise
+
+    def _effective_elapsed_steps(self, *, submit_step: int, submit_monotonic: float, now_monotonic: float) -> int:
+        step_elapsed = max(0, self._step_index - submit_step)
+        wall_elapsed = int(round(max(0.0, now_monotonic - submit_monotonic) * self.control_hz))
+        # 正常稳态允许 ±1 帧调度抖动保持步数精确；若墙钟明显领先于步数（如卡顿/阻塞），必须以墙钟为准防过期动作被采用
+        if wall_elapsed > step_elapsed + 1:
+            return wall_elapsed
+        return step_elapsed
+
     def _install_async_chunk(self, actions: list[np.ndarray], *, elapsed_steps: int) -> np.ndarray:
-        offset = min(max(0, elapsed_steps), len(actions) - 1)
+        offset = max(0, int(elapsed_steps))
+        if offset >= len(actions):
+            raise RuntimeError(
+                f"Async action chunk expired (elapsed_steps={offset} >= chunk_len={len(actions)})"
+            )
         aligned = [a.copy() for a in actions[offset:]]
+        if self.exec_chunk_size is not None:
+            aligned = aligned[: self.exec_chunk_size]
+        if not aligned:
+            raise RuntimeError("No actions left after async exec_chunk_size truncation")
+        validator = getattr(self, "action_validator", None)
+        if callable(validator):
+            for row in aligned:
+                validator(row)
         if self.blend_steps > 0 and self.action_queue:
             old_tail = list(self.action_queue)
             blend_n = min(self.blend_steps, len(old_tail), len(aligned))
             for i in range(blend_n):
                 w = float(i + 1) / float(blend_n + 1)
-                aligned[i] = ((1.0 - w) * old_tail[i] + w * aligned[i]).astype(np.float32)
+                new_action = aligned[i]
+                mixed = ((1.0 - w) * old_tail[i] + w * new_action).astype(np.float32)
+                # 仅对关节通道做跨块平滑过渡；夹爪通道采用时间对齐后的新目标，避免抓糖/交接半开半闭
+                for g_idx in self.gripper_indices:
+                    if 0 <= g_idx < mixed.shape[0]:
+                        mixed[g_idx] = new_action[g_idx]
+                aligned[i] = mixed
         self.action_queue = deque(aligned[1:])
         self._next_prefetch_step = self._step_index + self._replan_trigger_steps(len(aligned))
         return aligned[0]
 
     def _predict_async(self, images: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
         assert self._executor is not None
+        now_m = time.monotonic()
 
-        # 1. 若后台预取已完成，按已流逝步数时间对齐并平滑接管队列
+        # 0. 无论后台请求是否已完成，只要超过总墙钟超时预算一律丢弃并断连，绝不采用过期结果
+        if self._pending_future is not None and (now_m - self._pending_submit_monotonic) > self.infer_timeout_s:
+            self._pending_future = None
+            self.action_queue.clear()
+            self._close_client_transport()
+            raise TimeoutError(
+                f"Background inference timed out after {now_m - self._pending_submit_monotonic:.3f}s "
+                f"(limit={self.infer_timeout_s:.3f}s)"
+            )
+
+        # 1. 若后台预取已完成，同时结合步数与墙钟年龄时间对齐并平滑接管队列
         if self._pending_future is not None and self._pending_future.done():
             fut = self._pending_future
             submit_step = self._pending_submit_step
+            submit_m = self._pending_submit_monotonic
             self._pending_future = None
-            new_actions = fut.result()
-            action = self._install_async_chunk(new_actions, elapsed_steps=self._step_index - submit_step)
+            new_actions = self._wait_future_with_budget(fut, submit_monotonic=submit_m)
+            eff_elapsed = self._effective_elapsed_steps(
+                submit_step=submit_step,
+                submit_monotonic=submit_m,
+                now_monotonic=time.monotonic(),
+            )
+            action = self._install_async_chunk(new_actions, elapsed_steps=eff_elapsed)
             self.last_predict_source = "policy_async"
             self._step_index += 1
             return action
@@ -250,6 +410,7 @@ class OpenPIRemotePolicy:
                 imgs_copy = {k: np.asarray(v).copy() for k, v in images.items()}
                 state_copy = np.asarray(state, dtype=np.float32).copy()
                 self._pending_submit_step = self._step_index
+                self._pending_submit_monotonic = now_m
                 self._pending_future = self._executor.submit(self._infer_in_worker, imgs_copy, state_copy)
                 self.last_predict_source = "queue_prefetch"
             else:
@@ -261,16 +422,22 @@ class OpenPIRemotePolicy:
         if self._pending_future is not None:
             fut = self._pending_future
             submit_step = self._pending_submit_step
+            submit_m = self._pending_submit_monotonic
             self._pending_future = None
-            new_actions = fut.result()
-            action = self._install_async_chunk(new_actions, elapsed_steps=self._step_index - submit_step)
+            new_actions = self._wait_future_with_budget(fut, submit_monotonic=submit_m)
+            # 队列耗尽阻塞期间 _step_index 停止增长，需同时用真实墙钟时间换算经过帧数，防止盲目消费过时动作
+            step_elapsed = self._step_index - submit_step
+            wall_elapsed = int(round(max(0.0, time.monotonic() - submit_m) * self.control_hz))
+            action = self._install_async_chunk(new_actions, elapsed_steps=max(step_elapsed, wall_elapsed))
             self.last_predict_source = "policy_wait"
             self._step_index += 1
             return action
 
         imgs_copy = {k: np.asarray(v).copy() for k, v in images.items()}
         state_copy = np.asarray(state, dtype=np.float32).copy()
-        new_actions = self._executor.submit(self._infer_in_worker, imgs_copy, state_copy).result()
+        submit_m = time.monotonic()
+        fut = self._executor.submit(self._infer_in_worker, imgs_copy, state_copy)
+        new_actions = self._wait_future_with_budget(fut, submit_monotonic=submit_m)
         action = self._install_async_chunk(new_actions, elapsed_steps=0)
         self.last_predict_source = "policy"
         self._step_index += 1
@@ -282,6 +449,6 @@ class OpenPIRemotePolicy:
         if self.action_queue:
             self.last_predict_source = "queue"
             return self.action_queue.popleft()
-        response = self.client.infer(self.make_observation(images, state))
+        response = self._call_client_infer(self.make_observation(images, state))
         self.last_predict_source = "policy"
         return self._enqueue_actions(self._split_actions(response))

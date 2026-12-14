@@ -1,0 +1,7 @@
+# robonix/skill/piper_vla/run/status — 查询异步 VLA 任务状态
+# 空 run_id 表示查询最近一次任务
+string run_id
+---
+bool known
+string state
+string detail
