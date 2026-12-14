@@ -20,7 +20,8 @@ if __name__=='__main__':
         return params.to_pure_dict()
     abstract=jax.eval_shape(init,jax.random.key(0))
     expected={tuple(k):tuple(v.shape) for k,v in flatten_dict(abstract).items()}
-    meta=json.loads((ROOT/'pretrained/pi05_base/params/_METADATA').read_text())
+    from openpi.shared.model_paths import pretrained_root
+    meta=json.loads((pretrained_root()/'pi05_base/params/_METADATA').read_text())
     actual={tuple(x['key'] for x in v['key_metadata'])[1:]:tuple(v['value_metadata']['write_shape'])
             for v in meta['tree_metadata'].values()}
     if expected!=actual:

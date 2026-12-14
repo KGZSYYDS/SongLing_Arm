@@ -1,5 +1,6 @@
 # Local recordings and derived training data
 /data/
+/songling-arm_datasets-*/
 /data.*
 /vla/data/
 datasets/
@@ -12,6 +13,7 @@ lerobot_datasets/
 *.npy
 
 # Model weights and training output
+/models/
 /vla/pretrained/
 checkpoints/
 outputs/
@@ -26,6 +28,7 @@ wandb/
 
 # Local work, environments, build output and editor settings
 /.work/
+/logs/
 /.vscode/
 .venv/
 venv/

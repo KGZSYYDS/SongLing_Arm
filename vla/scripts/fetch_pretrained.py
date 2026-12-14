@@ -5,11 +5,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/'src'))
+from openpi.shared.model_paths import PRETRAINED_ROOT
 
 def valid(item, path):
     if not path.exists() or path.stat().st_size != int(item['size']):
@@ -114,7 +117,7 @@ def main():
     if listing.get('nextPageToken'):
         raise RuntimeError('Unexpected paginated checkpoint listing')
     items = listing['items']
-    dest = ROOT / 'pretrained/pi05_base'
+    dest = PRETRAINED_ROOT / 'pi05_base'
     dest.mkdir(parents=True, exist_ok=True)
     (dest / 'download_manifest.json').write_text(json.dumps(items, indent=2))
     with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ.get('PIPER_DOWNLOAD_FILES','2'))) as pool:
@@ -122,7 +125,7 @@ def main():
         for future in concurrent.futures.as_completed(futures):
             future.result()
     # Tokenizer is shared with the upstream tokenizer implementation.
-    tok = ROOT / 'pretrained/paligemma_tokenizer.model'
+    tok = PRETRAINED_ROOT / 'paligemma_tokenizer.model'
     with urllib.request.urlopen('https://storage.googleapis.com/storage/v1/b/big_vision/o/paligemma_tokenizer.model', timeout=30) as f:
         item = json.load(f)
     item['name'] = 'paligemma_tokenizer.model'
@@ -132,7 +135,7 @@ def main():
     assert len(payload) == int(item['size'])
     assert base64.b64encode(hashlib.md5(payload).digest()).decode() == item['md5Hash']
     tok.write_bytes(payload)
-    (ROOT / 'pretrained/tokenizer_manifest.json').write_text(json.dumps(item, indent=2))
+    (PRETRAINED_ROOT / 'tokenizer_manifest.json').write_text(json.dumps(item, indent=2))
     report = {'status':'passed', 'source':'gs://openpi-assets/checkpoints/pi05_base',
               'checkpoint_files':len(items), 'checkpoint_bytes':sum(int(x['size']) for x in items),
               'verification':'official MD5 or CRC32C for every checkpoint file; tokenizer MD5',

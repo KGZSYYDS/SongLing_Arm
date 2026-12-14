@@ -52,6 +52,23 @@ def hex_id(value):
     return f"0x{value:03X}"
 
 
+def joint_target_frames(angles_deg, control_offset=0, *, speed_ratio=5, high_follow=False):
+    """The same SDK encoder for debugger and model-driven joint commands."""
+    parser = C_PiperParserV3()
+    joint = ArmMsgJointCtrl(*(round(angle*1000) for angle in angles_deg))
+    commands = [(ArmMsgType.PiperMsgMotionCtrl_2, 'arm_motion_ctrl_2',
+                 ArmMsgMotionCtrl_2(1, 1, speed_ratio, 0xAD if high_follow else 0))]
+    commands.extend((kind, 'arm_joint_ctrl', joint) for kind in JOINT_TYPES)
+    frames = []
+    for kind, field, value in commands:
+        frame = can.Message(is_extended_id=False)
+        message = PiperMessage(type_=kind, **{field:value})
+        if not parser.EncodeMessage(message, frame):
+            raise RuntimeError('SDK 无法编码关节目标')
+        frames.append((frame.arbitration_id+control_offset, bytes(frame.data)))
+    return frames
+
+
 def now_utc():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -283,6 +300,7 @@ class Motion:
     next_step: float
     next_report: float
     reached_since: float | None = None
+    direct_target: bool = False
 
 
 class Session:
@@ -534,13 +552,8 @@ class Session:
         return current
 
     def send_joint_target(self, profile, angles):
-        self.encode(ArmMsgType.PiperMsgMotionCtrl_2, "arm_motion_ctrl_2",
-                    ArmMsgMotionCtrl_2(1, 1, 5, 0), profile.control)
-        raw = [round(angle * 1000) for angle in angles]
-        # JointCtrl is three V3 frames. The parser encodes payloads and selects their base IDs.
-        joint = ArmMsgJointCtrl(*raw)
-        for kind in JOINT_TYPES:
-            self.encode(kind, "arm_joint_ctrl", joint, profile.control)
+        for address, payload in joint_target_frames(angles, profile.control):
+            self.tx(address, payload)
 
     def command_motors(self, value):
         for motor in range(1, 7):
@@ -628,11 +641,13 @@ class Session:
                 self.finish_motion("cancelled", "操作者请求急停")
             self.encode(ArmMsgType.PiperMsgMotionCtrl_1, "arm_motion_ctrl_1", ArmMsgMotionCtrl_1(1, 0, 0),
                         profile.control)
-        elif name in ("zero", "nudge"):
+        elif name in ("zero", "nudge", "probe_joint"):
             current = self.follower_state(profile, at, require_enable=True)
-            if name == "nudge":
+            if name in ("nudge", "probe_joint"):
                 axis, delta = arg
-                if not 0 <= axis < 6 or not -STEP_DEGREES <= delta <= STEP_DEGREES:
+                if name == "probe_joint" and (axis != 3 or not 0 < abs(delta) <= 10):
+                    raise ValueError("上位机测试仅支持 J4 单轴、相对当前位置不超过 10°")
+                if name == "nudge" and (not 0 <= axis < 6 or not -STEP_DEGREES <= delta <= STEP_DEGREES):
                     raise ValueError("点动仅支持单轴 ±0.5°")
                 target = current.copy()
                 target[axis] += delta
@@ -641,8 +656,9 @@ class Session:
             self.check_limits(current)
             self.check_limits(target, position="目标位置")
             distance = max(abs(q - goal) for q, goal in zip(current, target))
-            label = "回零" if name == "zero" else "点动"
-            self.motion = Motion(arm_id, label, current, target, at, at + 10 + distance / 1.5, at, at)
+            label = "回零" if name == "zero" else "J4 单轴上位机测试" if name == "probe_joint" else "点动"
+            self.motion = Motion(arm_id, label, current, target, at, at + 10 + distance / 1.5, at, at,
+                                 direct_target=name == "probe_joint")
             self.log.event("motion_started", name=label, arm=hex_id(arm_id), before=current, target=target)
 
     def enable(self, arm_id, at):
@@ -710,6 +726,9 @@ class Session:
             profile = self.profiles[motion.arm_id]
             actual = self.follower_state(profile, at, require_enable=True)
             self.check_limits(actual)
+            if motion.direct_target and any(abs(actual[i]-motion.start[i]) > 1 for i in (0, 1, 2, 4, 5)):
+                self.finish_motion("aborted", "非 J4 轴反馈变化超过 1°，单轴测试已停止", actual)
+                return
             if at >= motion.until:
                 self.finish_motion("timeout", "未在时限内到位", actual)
                 return
@@ -727,8 +746,9 @@ class Session:
                 if at - motion.started > 3 and max(abs(q - begin) for q, begin in zip(actual, motion.start)) < 0.12:
                     self.finish_motion("no_movement", "反馈未显示关节移动", actual)
                     return
-            commanded = [q + max(-STEP_DEGREES, min(STEP_DEGREES, goal - q))
-                         for q, goal in zip(actual, motion.target)]
+            commanded = (motion.target.copy() if motion.direct_target else
+                         [q + max(-STEP_DEGREES, min(STEP_DEGREES, goal - q))
+                          for q, goal in zip(actual, motion.target)])
             self.send_joint_target(profile, commanded)
             motion.next_step = at + STEP_PERIOD
         except (OSError, ValueError, RuntimeError) as error:

@@ -436,7 +436,7 @@ def camera_devices(*, timeout=10):
 
 class CaptureSession:
     def __init__(self, store: EpisodeStore, cameras: dict[str, str], arms: dict[str, tuple[str, int, int]],
-                 *, mock: bool = False):
+                 *, mock: bool = False, can_worker_target=None):
         args = CaptureSettings(mock=mock)
         self.stop = threading.Event()
         self.arm_bindings = {} if mock else dict(arms)
@@ -457,7 +457,7 @@ class CaptureSession:
             for name, (port, feedback, target) in arms.items():
                 channels.setdefault(port, {})[name] = (feedback, target)
             workers.extend((camera_worker, (name, serial, args)) for name, serial in cameras.items())
-            workers.extend((can_worker, (port, bindings, self.home_requests[port], args))
+            workers.extend((can_worker_target or can_worker, (port, bindings, self.home_requests[port], args))
                            for port, bindings in channels.items())
         self.threads = [threading.Thread(target=target, args=(*values, self.monitor, self.stop), daemon=True)
                         for target, values in workers]

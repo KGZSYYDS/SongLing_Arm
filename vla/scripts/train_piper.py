@@ -1,4 +1,4 @@
-"""Guarded entry point for full-parameter JAX PI05 fine-tuning."""
+"""Guarded entry point for JAX PI05 full or LoRA fine-tuning."""
 import json
 import hashlib
 import os
@@ -15,8 +15,14 @@ os.environ.setdefault('JAX_COMPILATION_CACHE_DIR',str(ROOT/'.cache/jax'))
 if __name__=='__main__':
     from openpi.training import config
     cfg=config.cli()
-    if cfg.name!='pi05_piper_full':
-        raise ValueError('Use pi05_piper_full for this robot')
+    if cfg.name not in ('pi05_piper_full', 'pi05_piper_lora_30k'):
+        raise ValueError('Use a registered Piper configuration')
+    if cfg.name == 'pi05_piper_lora_30k':
+        if cfg.num_train_steps != 30000:
+            raise ValueError('This LoRA run requires exactly 30000 total training steps')
+        if (cfg.model.paligemma_variant, cfg.model.action_expert_variant) != ('gemma_2b_lora', 'gemma_300m_lora'):
+            raise ValueError('Both model components must use LoRA variants')
+        print('CONFIRMED: LoRA adapters only; 30000 total steps', flush=True)
     from openpi.training.piper_sqlite import PiperDataset
     ds=PiperDataset(cfg.data.repo_id.removeprefix('piper_sqlite:'),cfg.model.action_horizon)
     if any(ep['placeholder_task'] for ep in ds.manifest['episodes']):
@@ -29,7 +35,8 @@ if __name__=='__main__':
                 raise ValueError('Data changed after preparation: '+ep[name])
     # Prevent silently training random initialization or stale statistics.
     from fetch_pretrained import valid
-    base=ROOT/'pretrained/pi05_base'
+    from openpi.shared.model_paths import pretrained_root
+    base=pretrained_root()/'pi05_base'
     for item in json.loads((base/'download_manifest.json').read_text()):
         if not valid(item,base/item['name'].removeprefix('checkpoints/pi05_base/')):
             raise ValueError('Missing or corrupt pretrained file: '+item['name'])
@@ -37,6 +44,6 @@ if __name__=='__main__':
     compute(ds,cfg.assets_dirs/'piper')
     import jax
     if all(d.platform=='cpu' for d in jax.devices()):
-        raise RuntimeError('Full training requires a GPU; run validate_pipeline.py --tiny-step on CPU')
+        raise RuntimeError('Training requires a GPU; run validate_pipeline.py --tiny-step on CPU')
     from train import main
     main(cfg)

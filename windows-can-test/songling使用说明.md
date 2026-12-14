@@ -1,6 +1,6 @@
 # songling 环境
 
-环境位置：`D:\conda\envs\songling`，Python 3.10。
+在项目根目录使用 Python 3.10 的 `songling` 环境。
 该环境直接加载工作区的松灵 SDK 源码和 PiperX-ToolKit。SDK 版本为 `0.7.0a1`，项目调用 `C_PiperInterface_V3`。
 如果要恢复环境，从项目根目录运行 `python -m pip install -r windows-can-test/songling-requirements-lock.txt`。两套源码在清单中均采用可编辑安装。
 
@@ -20,17 +20,16 @@
 
 ## 手动启动
 
-在 Anaconda Prompt 中执行：
+在项目根目录打开 Anaconda Prompt，执行以下命令。
 
 ```bat
 conda activate songling
-cd /d C:\Users\yukang\Desktop\多智能体松灵机械臂
 python windows-can-test\songling_control.py
 python windows-can-test\songling_control.py --control
 ```
 
 使用虚拟 CAN 总线运行本工具的单元测试。`python -B -m unittest discover -s windows-can-test`
-检查 ToolKit 环境：`python PiperX-ToolKit/scripts/test_env.py`。
+检查 ToolKit 环境：`python data-collecting/scripts/test_env.py`。
 
 原仓库的硬件脚本默认使用 Linux SocketCAN；仅安装依赖不能使它们在 Windows 自动运行。
 本工具通过 SDK 的 `CreateCanBus` 接入 `gs_usb`。

@@ -191,6 +191,37 @@ class DebugSessionTests(unittest.TestCase):
             session.handle("zero", None, at, self.follower_id)
         self.assertEqual(session.bus.sent, [])
 
+    def test_single_j4_probe_sends_full_five_degree_goal_and_holds_other_axes(self):
+        session=self.session(self.follower,control_id=self.follower_id)
+        at=monotonic()
+        self.follower_reports(session,at)
+        session.limits_requested=at
+        self.limit_reports(session,at)
+        session.receive(at,'rx',self.follower.joint_ids[1],pack('>ii',0,35000))
+        session.handle('probe_joint',(3,5.),at,self.follower_id)
+        session.advance(at)
+        self.assertEqual(session.motion.target,[0.,0.,0.,40.,0.,0.])
+        self.assertEqual([a for a,_ in session.bus.sent],[0x161,0x165,0x166,0x167])
+        self.assertEqual(session.bus.sent[2][1],pack('>ii',0,40000))
+        self.assertEqual(session.bus.sent[1][1],bytes(8))
+        self.assertEqual(session.bus.sent[3][1],bytes(8))
+
+    def test_single_j4_probe_rejects_other_axes_and_more_than_ten_degrees(self):
+        session=self.session(self.follower,control_id=self.follower_id)
+        at=monotonic();self.follower_reports(session,at);session.limits_requested=at;self.limit_reports(session,at)
+        for arg in [(2,5.),(3,10.1),(3,0.)]:
+            with self.assertRaises(ValueError):session.handle('probe_joint',arg,at,self.follower_id)
+        self.assertEqual(session.bus.sent,[])
+
+    def test_single_j4_probe_does_not_ignore_existing_joint_limit_violations(self):
+        session=self.session(self.follower,control_id=self.follower_id)
+        at=monotonic();self.follower_reports(session,at);session.limits_requested=at;self.limit_reports(session,at)
+        session.limits[3]=(-170.,0.)
+        session.receive(at,'rx',self.follower.joint_ids[1],pack('>ii',976,35000))
+        with self.assertRaisesRegex(ValueError,'超出限位'):
+            session.handle('probe_joint',(3,5.),at,self.follower_id)
+        self.assertEqual(session.bus.sent,[])
+
     def test_reading_limits_for_homing_does_not_enable_or_move_the_arm(self):
         session = self.session(self.follower, control_id=self.follower_id)
         at = monotonic()
