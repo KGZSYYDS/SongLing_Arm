@@ -7,7 +7,7 @@ import math
 import multiprocessing as mp
 import os
 from pathlib import Path
-from queue import Empty, Full
+from queue import Empty, Full, Queue
 import threading
 import time
 
@@ -513,9 +513,10 @@ def camera_devices(*, timeout=10):
 
 class CaptureSession:
     def __init__(self, store: EpisodeStore, cameras: dict[str, str], arms: dict[str, tuple[str, int, int | None]],
-                 *, mock: bool = False, require_targets: bool = False):
+                 *, mock: bool = False, require_targets: bool = False, can_worker_target=None):
         args = CaptureSettings(mock=mock)
         self.stop = threading.Event()
+        self.home_requests = {} if mock else {port: Queue() for port, _, _ in arms.values()}
         workers = []
         if mock:
             req_targets = ARM_NAMES if require_targets else ()
@@ -543,8 +544,13 @@ class CaptureSession:
             for name, (port, feedback, target) in arms.items():
                 channels.setdefault(port, {})[name] = (feedback, target)
             workers.extend((camera_worker, (name, serial, args)) for name, serial in cameras.items())
-            workers.extend((can_worker, (port, bindings, args))
-                           for port, bindings in channels.items())
+            if can_worker_target is not None:
+                # 兼容 Partner A Windows 闭环部署传入的 6 参数 WindowsPolicyControl.can_worker
+                workers.extend((can_worker_target, (port, bindings, self.home_requests[port], args))
+                               for port, bindings in channels.items())
+            else:
+                workers.extend((can_worker, (port, bindings, args))
+                               for port, bindings in channels.items())
         self.threads = [threading.Thread(target=target, args=(*values, self.monitor, self.stop), daemon=True)
                         for target, values in workers]
         for thread in self.threads:
