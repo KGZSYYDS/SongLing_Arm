@@ -1,0 +1,31 @@
+## 启动 VLA 部署
+
+关闭占用相机、USB-CAN 的调试台和采集窗口，在项目根目录运行：
+
+python deploy_policy.py
+
+默认连接 172.28.150.213:8001，沿用 .work/data-collecting/desktop.json 的双从臂与三相机映射，任务为“把盘子放入栏中”。当前执行方式为完整双臂与夹爪轨迹的同步平滑，不再使用方案二的逐关节方向选点。
+
+左右臂和两个夹爪的 14 个通道使用同一组时间节点与执行相位，按模型给出的连续行顺序执行。每次提交连续 25 行，执行过程中后台预取新预测；新结果只替换待接替缓存，不打断当前已提交段。因此不会把较晚的收回姿态与较早的夹爪指令拼在一起。首次推理期间没有执行过动作时，从第 0 行开始；接段时按观测后实际执行的模型行数对齐，不按墙钟等待时长盲跳动作。
+
+段内采用形状保持的三次 PCHIP 插值，并对整段统一重定时；关节轨迹速度约 10°/s，夹爪插补速度不超过 0.1 m/s。所有通道共同放慢，保留模型的先后关系；块间从上一块末值连续接续。两路 CAN 消费同一采样点后轨迹才推进，默认约 50 Hz 下发。
+
+模型执行使用 SDK CAN / MOVE J 高跟随模式 0xAD，避免反复启动位置规划。高跟随下 SDK 速度比例无效，运动速度由上述上位机轨迹时标控制，界面显示的是轨迹速度。夹爪宽度与关节同相位下发，扭矩沿用参考程序的 1 N·m。固件限位与零位不修改，目标范围按 SDK 方式处理；没有额外的当前姿态范围拦截。
+
+默认先以位置速度模式、5% 回零速度回零双从臂六关节；两臂均在零位 ±0.5° 内持续 0.5 秒后才开始推理。回零不重新标定编码器、不发送夹爪回零指令。回零（双从臂 / Ctrl+H） 按钮先停模型再回零，完成后点击 恢复模型动作输出 继续。Esc、停止按钮或关窗会停发并清空当前段、待接替段及迟到结果，不额外发送保持、失能、复位或模式切换指令。
+
+显式设置默认参数：
+
+python deploy_policy.py --trajectory-speed-deg-s 10 --execution-rows 25 --output-hz 50
+
+--no-auto-home 跳过启动回零；--home-speed-ratio 5 设置回零速度。只查看相机与预测、不控制从臂时使用 python deploy_policy.py --preview。
+
+推理与诊断保存分离：PNG 和压缩快照由后台最多每秒保存一次，推理循环没有额外 100 ms 等待。模型输出按原有 radian/meter 合约使用，旧的方向选点与换块目标混合不再参与执行。
+
+CAN 接收由独立线程持续读取，USB 初始化依次进行，调度使用高分辨率 QPC。部署不要求主臂在线；收到外部控制指令只在窗口和日志提示。
+
+每次运行的日志为 logs/deployment/日期时间-PID.log，同名 .actions.jsonl 记录原始预测、轨迹激活、共同源行、共享采样编号、实际目标和反馈。最新日志路径在 .work/live-inference/latest_log.txt，状态在 .work/live-inference/control_status.json。分析命令：
+
+python data-collecting/scripts/analyze_policy_trace.py
+
+报告写入 vla/reports/action_timing_latest.json。详细接口见 [实时部署说明](data-collecting/LIVE_INFERENCE_CONTROL.txt)，额外依赖见 data-collecting/requirements-deployment-windows.txt。部署入口只允许单个实例运行。

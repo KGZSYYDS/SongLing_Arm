@@ -84,3 +84,6 @@ credentials.json
 /data-collecting/sudo
 .DS_Store
 Thumbs.db
+/songling-arm_datasets-*/
+/models/
+/logs/

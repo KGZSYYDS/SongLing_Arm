@@ -1,0 +1,4 @@
+# Additional dependencies for the existing PiPER collector environment (Python 3.10).
+scipy==1.15.3
+websockets==15.0.1
+msgpack==1.2.4

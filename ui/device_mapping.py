@@ -71,6 +71,10 @@ def arm_pairs(settings):
     return pairs
 
 
+def fixed_arm_pairs(settings):
+    return arm_pairs(settings) if settings.get("fixed") is True else {}
+
+
 def load_aliases(path=ALIASES_PATH):
     if not path.is_file():
         return {}

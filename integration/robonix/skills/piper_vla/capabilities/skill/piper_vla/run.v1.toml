@@ -1,9 +1,0 @@
-[contract]
-id = "robonix/skill/piper_vla/run"
-version = "1"
-kind = "skill"
-idl = "piper_vla/srv/RunVla.srv"
-description = "Run a dual-arm AgileX Piper VLA manipulation policy asynchronously for a natural-language instruction."
-
-[mode]
-type = "rpc"
