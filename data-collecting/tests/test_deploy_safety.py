@@ -768,7 +768,7 @@ class DeploySafetyFaultInjectionTests(unittest.TestCase):
             env.close()
             self.assertTrue(any(call.args == (env.close,) for call in mock_unreg.call_args_list))
 
-    def test_zero_phase_substep_interpolation_accuracy_and_cancel(self):
+    def test_substep_interpolation_accuracy_and_cancel(self):
         from piperx_toolkit.deploy.policy_runner import execute_action_with_interpolation
 
         sent: list[dict[str, np.ndarray | None]] = []
@@ -792,7 +792,7 @@ class DeploySafetyFaultInjectionTests(unittest.TestCase):
             "right": np.array([-0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01], dtype=np.float32),
         }
 
-        # 1. 5 个微步必须等距线性递增且第 5 步精确到达原目标（含 6 轴和夹爪，零相位误差）
+        # 1. 5 个微步必须等距线性递增且第 5 步精确到达本拍目标（含 6 轴和夹爪，无跨拍滞后）
         t0 = time.monotonic()
         completed = execute_action_with_interpolation(
             env,
@@ -1093,6 +1093,140 @@ class DeploySafetyFaultInjectionTests(unittest.TestCase):
                     port_resolver=lambda: {"usb-L": "can0"},
                     require_both_arms=True,
                 )
+
+        # 终审回归 1 (B1/B2): pre_substep_guard 阻塞期间收到取消或超时，单步与微步模式下绝不多发一帧
+        for substeps_n in (1, 5):
+            guard_cancel = threading.Event()
+            sent_guard: list[int] = []
+
+            class _GuardRecEnv:
+                def step(self, action, action_mode="absolute_joint", return_observation=False):
+                    sent_guard.append(1)
+
+            def _cancel_in_guard() -> None:
+                guard_cancel.set()
+
+            t0 = time.monotonic()
+            r_c = execute_action_with_interpolation_ex(
+                _GuardRecEnv(),
+                target,
+                obs=obs,
+                previous_action=None,
+                action_mode="absolute_joint",
+                step_dt=0.033,
+                interp_substeps=substeps_n,
+                cancel_check_fn=guard_cancel.is_set,
+                pre_substep_guard=_cancel_in_guard,
+                step_deadline=t0 + 0.033,
+            )
+            self.assertEqual(r_c, "canceled")
+            self.assertEqual(len(sent_guard), 0)
+
+            t0 = time.monotonic()
+            r_t = execute_action_with_interpolation_ex(
+                _GuardRecEnv(),
+                target,
+                obs=obs,
+                previous_action=None,
+                action_mode="absolute_joint",
+                step_dt=0.033,
+                interp_substeps=substeps_n,
+                pre_substep_guard=lambda: time.sleep(0.015),
+                step_deadline=t0 + 0.033,
+                task_deadline=t0 + 0.008,
+            )
+            self.assertEqual(r_t, "timeout")
+            self.assertEqual(len(sent_guard), 0)
+
+        # 终审回归 2 (B6): 首帧阻塞 24ms（33ms 周期、5 微步）必须跳过已过期中间槽位，绝不密集补发 5 帧
+        sent_times: list[float] = []
+        t0 = time.monotonic()
+
+        class _StallFirstEnv:
+            def step(self, action, action_mode="absolute_joint", return_observation=False):
+                sent_times.append(time.monotonic() - t0)
+                if len(sent_times) == 1:
+                    time.sleep(0.024)
+
+        res_stall = execute_action_with_interpolation_ex(
+            _StallFirstEnv(),
+            target,
+            obs=obs,
+            previous_action=None,
+            action_mode="absolute_joint",
+            step_dt=0.033,
+            interp_substeps=5,
+            step_deadline=t0 + 0.033,
+        )
+        self.assertEqual(res_stall, "completed")
+        self.assertLessEqual(len(sent_times), 3)
+
+        # 终审回归 3 (B7): 交互式 deploy_openpi_bimanual_step 首次实际执行 0.9 rad 跳变必须拦截
+        step_mod = _load_module("deploy_step_b7_mod", REPO_ROOT / "data-collecting/scripts/deploy_openpi_bimanual_step.py")
+        step_args = step_mod.build_parser().parse_args(["--backend", "mock", "--camera-backend", "mock", "--execute", "--no-smooth"])
+        env_step = DualPiperXEnv(DualPiperXEnvConfig(backend="mock", camera_backend="mock", gripper_unit="meter"), auto_connect=False)
+        env_step.connect()
+        try:
+            step_exec_count = 0
+            orig_es = env_step.step
+
+            def _cnt_es(action, action_mode="absolute_joint", return_observation=False):
+                nonlocal step_exec_count
+                step_exec_count += 1
+                return orig_es(action, action_mode=action_mode, return_observation=return_observation)
+
+            env_step.step = _cnt_es  # type: ignore[assignment]
+            bad_chunk = np.zeros((5, 14), dtype=np.float32)
+            bad_chunk[0, 0] = 0.9
+            with self.assertRaisesRegex(RuntimeError, "偏差过大"):
+                step_mod.execute_chunk_steps(
+                    env_step,
+                    bad_chunk,
+                    step_args,
+                    smoother=None,
+                    initial_obs=env_step.get_observation(include_arm=True, include_camera=False),
+                    previous_action=None,
+                    check_first_step_diff=True,
+                )
+            self.assertEqual(step_exec_count, 0)
+        finally:
+            env_step.close()
+
+        # 终审回归 4 (B9): SDK 底层 SendCanMessage 返回失败时 safe_stop() 必须返回 False
+        arm_can_fail = PiperArm(PiperArmConfig(name="left", can_name="can0", backend="mock"))
+        arm_can_fail.connected = True
+        fake_status = SimpleNamespace(SEND_MESSAGE_SUCCESS="OK", SEND_MESSAGE_FAILED="FAIL")
+        fake_can = SimpleNamespace(CAN_STATUS=fake_status, SendCanMessage=lambda *_a, **_kw: fake_status.SEND_MESSAGE_FAILED)
+
+        class _FailingCanSdkArm:
+            def __init__(self):
+                self._arm_can = fake_can
+
+            def GetArmStatus(self):
+                return SimpleNamespace(time_stamp=time.time(), arm_status=SimpleNamespace(ctrl_mode=1, arm_status=0))
+
+            def GetArmJointMsgs(self):
+                ts = time.time()
+                return SimpleNamespace(
+                    time_stamp=ts,
+                    joint_state=SimpleNamespace(joint_1=0, joint_2=0, joint_3=0, joint_4=0, joint_5=0, joint_6=0),
+                )
+
+            def GetArmGripperMsgs(self):
+                return SimpleNamespace(time_stamp=time.time(), gripper_state=SimpleNamespace(grippers_angle=0))
+
+            def GetArmEndPoseMsgs(self):
+                return SimpleNamespace(end_pose=SimpleNamespace())
+
+            def MotionCtrl_2(self, *_a):
+                self._arm_can.SendCanMessage(0x151, b"\x00" * 8)
+
+            def JointCtrl(self, *_a):
+                for cid in (0x155, 0x156, 0x157):
+                    self._arm_can.SendCanMessage(cid, b"\x00" * 8)
+
+        arm_can_fail.arm = _FailingCanSdkArm()
+        self.assertFalse(arm_can_fail.safe_stop())
 
 
 if __name__ == "__main__":

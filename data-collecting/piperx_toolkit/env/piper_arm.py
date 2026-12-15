@@ -278,11 +278,41 @@ class PiperArm:
                 except Exception as exc:
                     logger.warning("Aborting safe_stop hold on %s arm after mode/status change: %s", self.config.name, exc)
                     return False
-                # 以保守低速刷新一次当前姿态指令，令底层平滑停稳在当前位置
-                if hasattr(self.arm, "MotionCtrl_2"):
-                    self.arm.MotionCtrl_2(0x01, 0x01, min(20, max(1, int(self.config.speed_ratio))), 0x00)
-                if hasattr(self.arm, "JointCtrl"):
-                    self.arm.JointCtrl(*units.rad_to_joint_raw(hold_pos[:6]))
+                # 以保守低速刷新一次当前姿态指令，令底层平滑停稳在当前位置；并校验底层 CAN 发送结果
+                arm_can = getattr(self.arm, "_arm_can", None)
+                orig_send = getattr(arm_can, "SendCanMessage", None) if arm_can is not None else None
+                can_status = getattr(arm_can, "CAN_STATUS", None) if arm_can is not None else None
+                success_status = getattr(can_status, "SEND_MESSAGE_SUCCESS", None) if can_status is not None else None
+                can_results: list[Any] = []
+                wrap_can = callable(orig_send) and success_status is not None
+                if wrap_can:
+                    def _observed_send(*args, **kwargs):
+                        res = orig_send(*args, **kwargs)
+                        can_results.append(res)
+                        return res
+
+                    arm_can.SendCanMessage = _observed_send
+                try:
+                    sent_any_cmd = False
+                    if hasattr(self.arm, "MotionCtrl_2"):
+                        sent_any_cmd = True
+                        if self.arm.MotionCtrl_2(0x01, 0x01, min(20, max(1, int(self.config.speed_ratio))), 0x00) is False:
+                            return False
+                    if hasattr(self.arm, "JointCtrl"):
+                        sent_any_cmd = True
+                        if self.arm.JointCtrl(*units.rad_to_joint_raw(hold_pos[:6])) is False:
+                            return False
+                finally:
+                    if wrap_can:
+                        arm_can.SendCanMessage = orig_send
+                if wrap_can and sent_any_cmd:
+                    if not can_results or any(res is not success_status for res in can_results):
+                        logger.error(
+                            "safe_stop CAN send failed on %s arm: results=%r",
+                            self.config.name,
+                            can_results,
+                        )
+                        return False
                 return True
             return False
         except Exception:

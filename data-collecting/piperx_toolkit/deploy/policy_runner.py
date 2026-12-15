@@ -280,6 +280,10 @@ def execute_action_with_interpolation_ex(
             return aborted
         if pre_substep_guard is not None:
             pre_substep_guard()
+            # 守卫阻塞期间若收到取消或超时，下发紧前必须立刻拦下
+            aborted = _abort_state()
+            if aborted is not None:
+                return aborted
         env.step(frame, action_mode=action_mode, return_observation=False)
         aborted = _abort_state()
         if aborted is not None:
@@ -336,12 +340,17 @@ def execute_action_with_interpolation_ex(
             starts[side] = tgt_arr
 
     sub_dt = budget / float(effective_substeps)
-    for k in range(1, effective_substeps + 1):
+    k = 1
+    while k <= effective_substeps:
         aborted = _abort_state()
         if aborted is not None:
             return aborted
         if pre_substep_guard is not None:
             pre_substep_guard()
+            # 守卫阻塞期间若触发取消或任务超时，env.step() 紧前再次拦截，绝不多发一帧
+            aborted = _abort_state()
+            if aborted is not None:
+                return aborted
 
         frac = float(k) / float(effective_substeps)
         frame_action: dict[str, np.ndarray | None] = {"left": None, "right": None}
@@ -370,27 +379,35 @@ def execute_action_with_interpolation_ex(
         if aborted is not None:
             return aborted
 
-        if k < effective_substeps:
-            now = time.monotonic()
-            wait_s = (t0 + k * sub_dt) - now
-            if task_deadline is not None:
-                rem_task = float(task_deadline) - now
-                if rem_task <= 0.0:
-                    return "timeout"
-                wait_s = min(wait_s, rem_task)
-            if wait_s > 0.0:
-                if cancel_wait_fn is not None:
-                    if cancel_wait_fn(wait_s):
-                        return "canceled"
-                else:
-                    time.sleep(wait_s)
-            elif cancel_check_fn is None and cancel_wait_fn is not None:
-                # 即使超期 wait_s <= 0，也必须轮询一次 cancel_wait_fn(0.0) 防止取消漏检
-                if cancel_wait_fn(0.0):
+        if k >= effective_substeps:
+            break
+
+        # 若前序调用阻塞导致已越过中间槽位，跳过已过期中间帧，直接对齐下一实时槽位或末帧，避免密集补发
+        now = time.monotonic()
+        elapsed = max(0.0, now - t0)
+        current_slot = int(elapsed // sub_dt) + 1
+        next_k = min(effective_substeps, max(k + 1, current_slot + 1))
+        target_send_time = t0 + float(next_k - 1) * sub_dt
+        wait_s = target_send_time - now
+        if task_deadline is not None:
+            rem_task = float(task_deadline) - now
+            if rem_task <= 0.0:
+                return "timeout"
+            wait_s = min(wait_s, rem_task)
+        if wait_s > 0.0:
+            if cancel_wait_fn is not None:
+                if cancel_wait_fn(wait_s):
                     return "canceled"
-            aborted = _abort_state()
-            if aborted is not None:
-                return aborted
+            else:
+                time.sleep(wait_s)
+        elif cancel_check_fn is None and cancel_wait_fn is not None:
+            # 即使超期 wait_s <= 0，也必须轮询一次 cancel_wait_fn(0.0) 防止取消漏检
+            if cancel_wait_fn(0.0):
+                return "canceled"
+        aborted = _abort_state()
+        if aborted is not None:
+            return aborted
+        k = next_k
     return "completed"
 
 

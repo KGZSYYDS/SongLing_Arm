@@ -338,6 +338,9 @@ def execute_chunk_steps(
     smoother: BimanualActionSmoother | None,
     initial_obs: dict[str, np.ndarray],
     previous_action: dict[str, np.ndarray | None] | None,
+    *,
+    check_first_step_diff: bool = False,
+    max_start_joint_diff_rad: float = 0.5,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray | None] | None, int]:
     obs = initial_obs
     last_action = previous_action
@@ -348,6 +351,14 @@ def execute_chunk_steps(
         action = split_bimanual_action(row)
         if hasattr(env, "validate_action"):
             env.validate_action(action, action_mode=args.action_mode)
+        if idx == 0 and check_first_step_diff:
+            check_start_joint_diff(
+                obs,
+                action,
+                execute=True,
+                action_mode=str(args.action_mode),
+                max_start_joint_diff_rad=float(max_start_joint_diff_rad),
+            )
         if smoother is not None:
             action = smoother.filter(action, obs, last_action)
         if not args.allow_teaching_mode and hasattr(env, "guard_can_accept_motion"):
@@ -375,6 +386,7 @@ def run_step_deploy(env: DualPiperXEnv, policy: OpenPIRemotePolicy, args: argpar
     previous_state: np.ndarray | None = None
     previous_action: dict[str, np.ndarray | None] | None = None
     chunk_step = 0
+    executed_any = False
     print("OpenCV step mode: press Enter in the camera window to infer; press q/Esc to quit.")
     try:
         while args.max_chunks is None or chunk_step < args.max_chunks:
@@ -418,7 +430,10 @@ def run_step_deploy(env: DualPiperXEnv, policy: OpenPIRemotePolicy, args: argpar
                     smoother=smoother,
                     initial_obs=obs,
                     previous_action=previous_action,
+                    check_first_step_diff=not executed_any,
                 )
+                if executed > 0:
+                    executed_any = True
                 print(f"executed_steps={executed}/{current_chunk.shape[0]}")
             else:
                 print("DRY-RUN: chunk was not executed.")
@@ -503,7 +518,8 @@ def main() -> None:
         print("Interrupted, stopping step deployment.")
     finally:
         if arms_enabled:
-            env.safe_stop()
+            if env.safe_stop() is False:
+                print("WARNING: safe_stop did not confirm hold command on both arms; verify arm status immediately.")
         if policy is not None:
             try:
                 policy.close()
