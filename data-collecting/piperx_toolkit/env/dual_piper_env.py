@@ -54,7 +54,9 @@ class DualPiperXEnv:
         self._closed = False
         if auto_connect:
             self.connect()
-        atexit.register(self.close)
+        else:
+            atexit.unregister(self.close)
+            atexit.register(self.close)
 
     def _arm_config(self, name: str, can_name: str) -> PiperArmConfig:
         return PiperArmConfig(
@@ -97,13 +99,20 @@ class DualPiperXEnv:
             self.left_arm.safe_stop()
             raise
 
-    def safe_stop(self) -> None:
-        """分臂独立保护的安全停机，避免一侧异常阻断另一侧停稳。"""
+    def safe_stop(self, *, raise_on_error: bool = False) -> bool:
+        """分臂独立保护的安全停机，避免一侧异常阻断另一侧停稳；返回是否双臂均已确认停稳。"""
+        failures: list[str] = []
         for side, arm in (("left", self.left_arm), ("right", self.right_arm)):
             try:
-                arm.safe_stop()
-            except Exception:
+                ok = arm.safe_stop()
+                if ok is False:
+                    failures.append(f"{side} arm safe_stop unconfirmed")
+            except Exception as exc:
                 logger.exception("Failed safe_stop on %s arm", side)
+                failures.append(f"{side} arm safe_stop raised {exc}")
+        if failures and raise_on_error:
+            raise RuntimeError("; ".join(failures))
+        return not failures
 
     def check_cameras_healthy(self, *, max_age_s: float | None = None) -> None:
         self.cameras.health_check(max_age_s=max_age_s)

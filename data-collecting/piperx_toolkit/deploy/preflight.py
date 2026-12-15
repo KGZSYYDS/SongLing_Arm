@@ -30,6 +30,7 @@ def apply_desktop_config(
     *,
     camera_backend: str,
     port_resolver: Callable[[], dict[str, str]] | None = None,
+    require_both_arms: bool = False,
 ) -> DualPiperXEnvConfig:
     """将 desktop.json 中的双臂 CAN 映射与三路相机序列号安全合并进 DualPiperXEnvConfig。"""
     _ensure_repo_root_on_path()
@@ -40,6 +41,12 @@ def apply_desktop_config(
         raise FileNotFoundError(f"未找到或空的本机设备配置: {desktop_config_path}")
 
     pairs = arm_pairs(settings)
+    if require_both_arms and config.backend == "sdk":
+        missing_arms = [side for side in ("left", "right") if side not in pairs]
+        if missing_arms:
+            raise ValueError(
+                f"实机设备配置 {desktop_config_path} 缺少 {missing_arms} 臂 CAN 映射，拒绝回退到默认 YAML 端口"
+            )
     if port_resolver is not None:
         ports = port_resolver()
     else:
@@ -117,6 +124,7 @@ def validate_server_contract(
     observation_format: str,
     chunk_size: int,
     prompt: str = "",
+    strict_contract: bool = False,
 ) -> None:
     """握手后核对服务端契约，避免空 metadata/单位/视角/动作维度/动作模式/prompt 失配直接下发真机。"""
     if not metadata:
@@ -141,28 +149,55 @@ def validate_server_contract(
         raise ValueError(f"关节单位不匹配：期望 'radian'，服务端声明为 {server_joint_unit!r}")
 
     server_action_dim = metadata.get("action_dim")
-    if isinstance(server_action_dim, int) and server_action_dim > 0 and server_action_dim != action_dim:
-        raise ValueError(
-            f"动作维度不匹配：服务端声明 action_dim={server_action_dim}，当前客户端为 {action_dim}"
-        )
+    if server_action_dim is not None:
+        if isinstance(server_action_dim, bool) or not isinstance(server_action_dim, int) or server_action_dim <= 0:
+            raise ValueError(f"服务端声明了非法的 action_dim={server_action_dim!r}")
+        if server_action_dim != action_dim:
+            raise ValueError(
+                f"动作维度不匹配：服务端声明 action_dim={server_action_dim}，当前客户端为 {action_dim}"
+            )
 
     server_mode = metadata.get("action_mode")
-    if isinstance(server_mode, str) and server_mode and server_mode != action_mode:
-        raise ValueError(
-            f"动作模式不匹配：服务端声明 action_mode={server_mode!r}，当前客户端为 {action_mode!r}"
-        )
+    if server_mode is not None:
+        if not isinstance(server_mode, str) or not server_mode:
+            raise ValueError(f"服务端声明了非法的 action_mode={server_mode!r}")
+        if server_mode != action_mode:
+            raise ValueError(
+                f"动作模式不匹配：服务端声明 action_mode={server_mode!r}，当前客户端为 {action_mode!r}"
+            )
 
     server_obs_fmt = metadata.get("observation_format")
-    if isinstance(server_obs_fmt, str) and server_obs_fmt and server_obs_fmt != observation_format:
-        raise ValueError(
-            f"观测格式不匹配：服务端要求 observation_format={server_obs_fmt!r}，当前客户端为 {observation_format!r}"
-        )
+    if server_obs_fmt is not None:
+        if not isinstance(server_obs_fmt, str) or not server_obs_fmt:
+            raise ValueError(f"服务端声明了非法的 observation_format={server_obs_fmt!r}")
+        if server_obs_fmt != observation_format:
+            raise ValueError(
+                f"观测格式不匹配：服务端要求 observation_format={server_obs_fmt!r}，当前客户端为 {observation_format!r}"
+            )
 
     server_horizon = metadata.get("action_horizon")
-    if isinstance(server_horizon, int) and server_horizon > 0 and chunk_size > server_horizon:
-        raise ValueError(
-            f"chunk_size ({chunk_size}) 超过服务端模型 action_horizon ({server_horizon})"
+    if server_horizon is not None:
+        if isinstance(server_horizon, bool) or not isinstance(server_horizon, int) or server_horizon <= 0:
+            raise ValueError(f"服务端声明了非法的 action_horizon={server_horizon!r}")
+        if chunk_size > server_horizon:
+            raise ValueError(
+                f"chunk_size ({chunk_size}) 超过服务端模型 action_horizon ({server_horizon})"
+            )
+
+    if execute and strict_contract:
+        required_keys = (
+            "gripper_unit",
+            "joint_unit",
+            "action_dim",
+            "action_mode",
+            "observation_format",
+            "action_horizon",
         )
+        missing = [k for k in required_keys if metadata.get(k) is None]
+        if missing:
+            raise ValueError(
+                f"实机严格契约校验失败：服务端 metadata 缺少必需字段 {missing}，拒绝启动"
+            )
 
     if metadata.get("engine") == "apxinf":
         if not str(prompt or "").strip() and not bool(metadata.get("has_default_prompt")):

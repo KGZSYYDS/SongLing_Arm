@@ -23,6 +23,7 @@ from piperx_toolkit.deploy.policy_runner import (
 )
 from piperx_toolkit.deploy.preflight import (
     check_required_cameras_present,
+    check_start_joint_diff,
     validate_execution_safety_flags,
 )
 from piperx_toolkit.utils.logging import setup_logging
@@ -476,12 +477,21 @@ def main() -> None:
             env.check_cameras_healthy()
             # 首帧干跑预检后再使能双臂
             pre_obs = env.get_observation(include_arm=True, include_camera=True)
-            infer_chunk(policy, default_images(pre_obs), default_state(pre_obs), chunk_size=args.chunk_size)
+            pre_chunk = infer_chunk(policy, default_images(pre_obs), default_state(pre_obs), chunk_size=args.chunk_size)
+            pre_first = split_bimanual_action(pre_chunk[0])
+            env.validate_action(pre_first, action_mode=args.action_mode)
+            check_start_joint_diff(
+                pre_obs,
+                pre_first,
+                execute=True,
+                action_mode=str(args.action_mode),
+                max_start_joint_diff_rad=0.5,
+            )
             if not args.allow_teaching_mode:
                 env.guard_can_accept_motion()
             env.check_cameras_healthy()
-            env.enable_arms()
             arms_enabled = True
+            env.enable_arms()
 
         print(
             f"step_mode action_mode={args.action_mode} chunk_size={args.chunk_size} hz={args.hz} "

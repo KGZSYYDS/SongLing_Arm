@@ -847,6 +847,253 @@ class DeploySafetyFaultInjectionTests(unittest.TestCase):
         self.assertFalse(completed_cancel)
         self.assertEqual(len(sent), 1)
 
+    def test_substep_interpolation_safety_guards_b1_to_b10(self):
+        import atexit
+        from piperx_toolkit.deploy.policy_runner import (
+            BimanualActionSmoother,
+            execute_action_with_interpolation_ex,
+        )
+        from piperx_toolkit.deploy.preflight import apply_desktop_config, validate_server_contract
+
+        obs = {
+            "left_joint_pos": np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01], dtype=np.float32),
+            "right_joint_pos": np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01], dtype=np.float32),
+        }
+        target = {
+            "left": np.array([0.08, 0.0, 0.0, 0.0, 0.0, 0.0, 0.03], dtype=np.float32),
+            "right": np.array([0.08, 0.0, 0.0, 0.0, 0.0, 0.0, 0.03], dtype=np.float32),
+        }
+
+        # B1: 第 1 微步慢阻塞导致 wait_s <= 0 时触发取消，必须立即中止不再发送剩余 4 步
+        cancel_flag = threading.Event()
+        sent_b1: list[np.ndarray] = []
+
+        class _SlowCancelEnv:
+            def step(self, action, action_mode="absolute_joint", return_observation=False):
+                sent_b1.append(action["left"].copy())
+                cancel_flag.set()
+                time.sleep(0.06)
+
+        t0 = time.monotonic()
+        res_b1 = execute_action_with_interpolation_ex(
+            _SlowCancelEnv(),
+            target,
+            obs=obs,
+            previous_action=None,
+            action_mode="absolute_joint",
+            step_dt=0.05,
+            interp_substeps=5,
+            cancel_check_fn=cancel_flag.is_set,
+            cancel_wait_fn=cancel_flag.wait,
+            step_deadline=t0 + 0.05,
+        )
+        self.assertEqual(res_b1, "canceled")
+        self.assertEqual(len(sent_b1), 1)
+
+        # B2: task_deadline 在微步执行中途到期必须及时返回 timeout，不再发满全部 5 步
+        sent_b2: list[np.ndarray] = []
+
+        class _StepEnvB2:
+            def step(self, action, action_mode="absolute_joint", return_observation=False):
+                sent_b2.append(action["left"].copy())
+
+        t0 = time.monotonic()
+        res_b2 = execute_action_with_interpolation_ex(
+            _StepEnvB2(),
+            target,
+            obs=obs,
+            previous_action=None,
+            action_mode="absolute_joint",
+            step_dt=0.10,
+            interp_substeps=5,
+            step_deadline=t0 + 0.10,
+            task_deadline=t0 + 0.025,
+        )
+        self.assertEqual(res_b2, "timeout")
+        self.assertLess(len(sent_b2), 5)
+
+        # B3: previous_action 领先当前实测（0.12 vs 0.00）时，任何微步不得突破 max_joint_delta_rad=0.08
+        sent_b3: list[np.ndarray] = []
+
+        class _StepEnvB3:
+            def step(self, action, action_mode="absolute_joint", return_observation=False):
+                sent_b3.append(action["left"].copy())
+
+        prev_ahead = {
+            "left": np.array([0.12, 0.0, 0.0, 0.0, 0.0, 0.0, 0.06], dtype=np.float32),
+            "right": np.array([0.12, 0.0, 0.0, 0.0, 0.0, 0.0, 0.06], dtype=np.float32),
+        }
+        t0 = time.monotonic()
+        res_b3 = execute_action_with_interpolation_ex(
+            _StepEnvB3(),
+            target,
+            obs=obs,
+            previous_action=prev_ahead,
+            action_mode="absolute_joint",
+            step_dt=0.03,
+            interp_substeps=5,
+            step_deadline=t0 + 0.03,
+            max_joint_delta_rad=0.08,
+            max_gripper_delta=0.025,
+            gripper_min=0.0,
+            gripper_max=0.07,
+        )
+        self.assertEqual(res_b3, "completed")
+        self.assertEqual(len(sent_b3), 5)
+        for frame in sent_b3:
+            self.assertLessEqual(abs(float(frame[0] - obs["left_joint_pos"][0])), 0.0801)
+            self.assertLessEqual(abs(float(frame[6] - obs["left_joint_pos"][6])), 0.0251)
+
+        # B4: 第 1 微步后机械臂切示教模式，pre_substep_guard 必须在第 2 微步发前拦截
+        env_b4 = DualPiperXEnv(DualPiperXEnvConfig(backend="mock", camera_backend="mock", gripper_unit="meter"), auto_connect=False)
+        env_b4.connect()
+        try:
+            orig_step = env_b4.step
+            b4_calls = 0
+
+            def _flip_after_first(action, action_mode="absolute_joint", return_observation=False):
+                nonlocal b4_calls
+                b4_calls += 1
+                orig_step(action, action_mode=action_mode, return_observation=return_observation)
+                env_b4.left_arm.arm.ctrl_mode = 0x02
+
+            env_b4.step = _flip_after_first  # type: ignore[assignment]
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "teaching"):
+                execute_action_with_interpolation_ex(
+                    env_b4,
+                    target,
+                    obs=obs,
+                    previous_action=None,
+                    action_mode="absolute_joint",
+                    step_dt=0.03,
+                    interp_substeps=5,
+                    pre_substep_guard=env_b4.guard_can_accept_motion,
+                    step_deadline=t0 + 0.03,
+                )
+            self.assertEqual(b4_calls, 1)
+        finally:
+            env_b4.close()
+
+        # B6: 预算仅 10ms 时动态收缩微步数（<= 2 步，不 2ms 密集连发 5 帧）；越界/非 absolute_joint 拒绝
+        sent_b6: list[np.ndarray] = []
+
+        class _StepEnvB6:
+            def step(self, action, action_mode="absolute_joint", return_observation=False):
+                sent_b6.append(action["left"].copy())
+
+        t0 = time.monotonic()
+        execute_action_with_interpolation_ex(
+            _StepEnvB6(),
+            target,
+            obs=obs,
+            previous_action=None,
+            action_mode="absolute_joint",
+            step_dt=0.033,
+            interp_substeps=5,
+            step_deadline=t0 + 0.010,
+            min_substep_interval_s=0.004,
+        )
+        self.assertEqual(len(sent_b6), 2)
+        with self.assertRaises(ValueError):
+            execute_action_with_interpolation_ex(
+                _StepEnvB6(), target, obs=obs, previous_action=None, action_mode="absolute_joint", step_dt=0.03, interp_substeps=11
+            )
+        with self.assertRaises(ValueError):
+            execute_action_with_interpolation_ex(
+                _StepEnvB6(), target, obs=obs, previous_action=None, action_mode="absolute_eef", step_dt=0.03, interp_substeps=5
+            )
+
+        # B7: PolicyRunner 正式 step == 0 必须复检首步位姿偏差（即便不开平滑器也要拦截 0.8 rad 跳变）
+        env_b7 = DualPiperXEnv(DualPiperXEnvConfig(backend="mock", camera_backend="mock", gripper_unit="meter"), auto_connect=False)
+        env_b7.connect()
+        try:
+            step_calls_b7 = 0
+            orig_b7_step = env_b7.step
+
+            def _count_b7(action, action_mode="absolute_joint", return_observation=False):
+                nonlocal step_calls_b7
+                step_calls_b7 += 1
+                return orig_b7_step(action, action_mode=action_mode, return_observation=return_observation)
+
+            env_b7.step = _count_b7  # type: ignore[assignment]
+            big_jump = np.zeros(14, dtype=np.float32)
+            big_jump[0] = 0.8
+            runner_b7 = PolicyRunner(
+                env_b7,
+                policy=SimpleNamespace(predict=lambda _imgs, _st: big_jump),
+                action_mode="absolute_joint",
+                hz=30.0,
+                smooth_actions=False,
+                execute=True,
+                max_start_joint_diff_rad=0.5,
+            )
+            with self.assertRaisesRegex(RuntimeError, "偏差过大"):
+                runner_b7.run(max_steps=1)
+            self.assertEqual(step_calls_b7, 0)
+        finally:
+            env_b7.close()
+
+        # B8: 实机严格契约禁止仅传 gripper_unit 缺其他必填字段
+        with self.assertRaisesRegex(ValueError, "缺少必需字段"):
+            validate_server_contract(
+                {"gripper_unit": "meter"},
+                execute=True,
+                gripper_unit="meter",
+                action_dim=14,
+                action_mode="absolute_joint",
+                observation_format="aloha",
+                chunk_size=25,
+                prompt="pick",
+                strict_contract=True,
+            )
+
+        # B9: safe_stop 无法确认时返回 False / raise_on_error 抛错，且 preflight_and_enable 使能异常必调 safe_stop
+        env_b9 = DualPiperXEnv(DualPiperXEnvConfig(backend="mock", camera_backend="mock", gripper_unit="meter"), auto_connect=False)
+        env_b9.connect()
+        try:
+            env_b9.left_arm.arm.ctrl_mode = 0x02  # 示教模式下禁止发 JointCtrl，safe_stop 返回 False
+            self.assertFalse(env_b9.safe_stop())
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                env_b9.safe_stop(raise_on_error=True)
+        finally:
+            env_b9.close()
+
+        deploy = _load_module("deploy_bimanual_b9_mod", REPO_ROOT / "data-collecting/scripts/deploy_openpi_bimanual.py")
+        args_b9 = deploy.build_parser().parse_args(["--backend", "mock", "--camera-backend", "mock", "--execute", "--prompt", "ok"])
+        env_partial = DualPiperXEnv(DualPiperXEnvConfig(backend="mock", camera_backend="mock", gripper_unit="meter"), auto_connect=False)
+        env_partial.connect()
+        try:
+            stop_called = []
+            env_partial.safe_stop = lambda **kw: (stop_called.append(True) or True)  # type: ignore[assignment]
+            env_partial.enable_arms = lambda: (_ for _ in ()).throw(RuntimeError("right arm enable failed"))  # type: ignore[assignment]
+            with self.assertRaisesRegex(RuntimeError, "right arm enable failed"):
+                deploy.preflight_and_enable(env_partial, SimpleNamespace(predict=lambda _i, st: st.copy()), args_b9)
+            self.assertEqual(stop_called, [True])
+        finally:
+            env_partial.close()
+
+        # B10: auto_connect=True 仅注册 1 次 atexit；require_both_arms 拒绝缺臂 desktop.json
+        with mock.patch.object(atexit, "register", wraps=atexit.register) as mock_reg:
+            env_auto = DualPiperXEnv(DualPiperXEnvConfig(backend="mock", camera_backend="mock"), auto_connect=True)
+            try:
+                reg_count = sum(1 for call in mock_reg.call_args_list if call.args == (env_auto.close,))
+                self.assertEqual(reg_count, 1)
+            finally:
+                env_auto.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            one_arm = Path(tmp) / "one_arm.json"
+            one_arm.write_text(json.dumps({"left": "usb-L:2A5"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "缺少.*right"):
+                apply_desktop_config(
+                    DualPiperXEnvConfig(backend="sdk", camera_backend="realsense"),
+                    one_arm,
+                    camera_backend="realsense",
+                    port_resolver=lambda: {"usb-L": "can0"},
+                    require_both_arms=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

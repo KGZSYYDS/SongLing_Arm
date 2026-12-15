@@ -26,11 +26,12 @@ for _path in (
 from piperx_toolkit import DualPiperXEnv
 from piperx_toolkit.deploy.openpi_remote import OpenPIRemotePolicy
 from piperx_toolkit.deploy.policy_runner import (
+    MAX_INTERP_SUBSTEPS,
     BimanualActionSmoother,
     PolicyRunner,
     default_images,
     default_state,
-    execute_action_with_interpolation,
+    execute_action_with_interpolation_ex,
     predict_with_policy,
     split_bimanual_action,
 )
@@ -145,7 +146,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--interp-substeps",
         type=int,
         default=1,
-        help="Sub-step linear interpolation count within each control tick for absolute_joint (e.g. 5 => 150 Hz at 30 Hz loop, zero phase lag).",
+        help=(
+            f"Sub-step 14-dim linear interpolation count within each control tick for absolute_joint "
+            f"(1..{MAX_INTERP_SUBSTEPS}; e.g. 5 => nominal 150 Hz command update rate at 30 Hz loop, no cross-tick lag)."
+        ),
     )
     control.add_argument("--duration", type=float, default=0.0, help="Run time in seconds. 0 = until Ctrl+C.")
     control.add_argument("--max-steps", type=int, default=None, help="Maximum control steps.")
@@ -222,20 +226,25 @@ def _apply_desktop_config(
     *,
     camera_backend: str,
     port_resolver=None,
+    require_both_arms: bool = False,
 ) -> DualPiperXEnvConfig:
     return _shared_apply_desktop_config(
         config,
         desktop_config_path,
         camera_backend=camera_backend,
         port_resolver=port_resolver,
+        require_both_arms=require_both_arms,
     )
 
 
 def build_env_config(args: argparse.Namespace, *, port_resolver=None) -> DualPiperXEnvConfig:
     if not math.isfinite(args.hz) or args.hz <= 0:
         raise ValueError(f"--hz 必须为正有限数，当前为 {args.hz!r}")
-    if int(getattr(args, "interp_substeps", 1)) < 1:
-        raise ValueError(f"--interp-substeps 必须 >= 1，当前为 {args.interp_substeps!r}")
+    substeps = int(getattr(args, "interp_substeps", 1))
+    if substeps < 1 or substeps > MAX_INTERP_SUBSTEPS:
+        raise ValueError(f"--interp-substeps 必须在 [1, {MAX_INTERP_SUBSTEPS}] 范围内，当前为 {args.interp_substeps!r}")
+    if substeps > 1 and str(getattr(args, "action_mode", "absolute_joint")) != "absolute_joint":
+        raise ValueError(f"--interp-substeps > 1 仅支持 absolute_joint 模式，当前为 {args.action_mode!r}")
     config = load_env_config(args.config, backend=args.backend, camera_backend=args.camera_backend)
     if args.desktop_config:
         _apply_desktop_config(
@@ -243,6 +252,7 @@ def build_env_config(args: argparse.Namespace, *, port_resolver=None) -> DualPip
             args.desktop_config,
             camera_backend=args.camera_backend,
             port_resolver=port_resolver,
+            require_both_arms=(args.backend == "sdk"),
         )
     if config.backend == "sdk" and config.left_can == config.right_can:
         raise ValueError(f"左右臂 CAN 端口重复 ({config.left_can!r})，拒绝启动以防双臂控制错乱")
@@ -275,6 +285,7 @@ def validate_server_contract(metadata: dict[str, Any], args: argparse.Namespace)
         observation_format=str(args.observation_format),
         chunk_size=int(args.chunk_size),
         prompt=str(args.prompt or ""),
+        strict_contract=bool(args.execute and getattr(args, "backend", "sdk") == "sdk"),
     )
 
 
@@ -336,7 +347,16 @@ def preflight_and_enable(
             env.guard_can_accept_motion()
         if hasattr(env, "check_cameras_healthy"):
             env.check_cameras_healthy()
-        env.enable_arms()
+        try:
+            env.enable_arms()
+        except BaseException:
+            # 防止部分使能异常或中断导致已使能单臂跳过安全停机
+            if hasattr(env, "safe_stop"):
+                try:
+                    env.safe_stop()
+                except Exception:
+                    pass
+            raise
         return True
     return False
 
@@ -437,17 +457,27 @@ def run_timing_profile(
             action = split_bimanual_action(raw_action)
             if hasattr(env, "validate_action"):
                 env.validate_action(action, action_mode=args.action_mode)
+            if args.execute and step == 0:
+                check_start_joint_diff(
+                    obs,
+                    action,
+                    execute=True,
+                    action_mode=str(args.action_mode),
+                    max_start_joint_diff_rad=float(getattr(args, "max_start_joint_diff_rad", 0.5)),
+                )
             if smoother is not None:
                 action = smoother.filter(action, obs, previous_action)
 
             step_deadline = next_tick + dt
             control_t0 = time.monotonic()
             if args.execute:
-                if not args.allow_teaching_mode and hasattr(env, "guard_can_accept_motion"):
-                    env.guard_can_accept_motion()
-                if hasattr(env, "check_cameras_healthy"):
-                    env.check_cameras_healthy()
-                execute_action_with_interpolation(
+                def _guard_substep() -> None:
+                    if not args.allow_teaching_mode and hasattr(env, "guard_can_accept_motion"):
+                        env.guard_can_accept_motion()
+                    if hasattr(env, "check_cameras_healthy"):
+                        env.check_cameras_healthy()
+
+                execute_action_with_interpolation_ex(
                     env,
                     action,
                     obs=obs,
@@ -455,7 +485,12 @@ def run_timing_profile(
                     action_mode=args.action_mode,
                     step_dt=dt,
                     interp_substeps=int(getattr(args, "interp_substeps", 1)),
+                    pre_substep_guard=_guard_substep,
                     step_deadline=step_deadline,
+                    max_joint_delta_rad=smoother.max_joint_delta_rad if smoother is not None else None,
+                    max_gripper_delta=smoother.max_gripper_delta if smoother is not None else None,
+                    gripper_min=smoother.gripper_min if smoother is not None else 0.0,
+                    gripper_max=smoother.gripper_max if smoother is not None else None,
                 )
             control_ms = (time.monotonic() - control_t0) * 1000.0
 
@@ -579,6 +614,7 @@ def main() -> None:
                 execute=args.execute,
                 print_every=args.print_every,
                 interp_substeps=args.interp_substeps,
+                max_start_joint_diff_rad=args.max_start_joint_diff_rad,
             )
             runner.run(max_steps=max_steps)
     except KeyboardInterrupt:
@@ -587,7 +623,8 @@ def main() -> None:
         signal.signal(signal.SIGTERM, prev_sigterm)
         # 优先立即停稳机械臂，避免网络关闭阻塞延迟硬件停机
         if arms_enabled:
-            env.safe_stop()
+            if env.safe_stop() is False:
+                print("WARNING: safe_stop did not confirm hold command on both arms; verify arm status immediately.")
         if policy is not None:
             try:
                 policy.close()

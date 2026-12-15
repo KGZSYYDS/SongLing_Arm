@@ -236,10 +236,13 @@ class PiperArm:
         if hasattr(arm, "DisableArm"):
             arm.DisableArm(7)
 
-    def safe_stop(self) -> None:
-        """安全停机：仅在当前模式允许且拿到新鲜反馈时下发保持当前位姿指令，绝不发送陈旧目标，也不盲目失能掉臂。"""
+    def safe_stop(self) -> bool:
+        """安全停机：仅在当前模式允许且拿到新鲜反馈时下发保持当前位姿指令，绝不发送陈旧目标，也不盲目失能掉臂。
+
+        返回 True 表示未连接（无需停机）或已成功下发保持指令；返回 False 表示停机命令未能确认发送。
+        """
         if not self.connected or self.arm is None:
-            return
+            return True
         try:
             try:
                 self.guard_can_accept_motion()
@@ -249,7 +252,7 @@ class PiperArm:
                     self.config.name,
                     exc,
                 )
-                return
+                return False
 
             hold_pos: np.ndarray | None = None
             try:
@@ -266,7 +269,7 @@ class PiperArm:
                         self.config.name,
                         exc,
                     )
-                    return
+                    return False
 
             if hold_pos is not None and np.all(np.isfinite(hold_pos)):
                 # 发送保持指令前再做一次快速模式与错误复核，防止读状态期间切入示教/故障仍发 JointCtrl
@@ -274,14 +277,17 @@ class PiperArm:
                     self.guard_can_accept_motion()
                 except Exception as exc:
                     logger.warning("Aborting safe_stop hold on %s arm after mode/status change: %s", self.config.name, exc)
-                    return
+                    return False
                 # 以保守低速刷新一次当前姿态指令，令底层平滑停稳在当前位置
                 if hasattr(self.arm, "MotionCtrl_2"):
                     self.arm.MotionCtrl_2(0x01, 0x01, min(20, max(1, int(self.config.speed_ratio))), 0x00)
                 if hasattr(self.arm, "JointCtrl"):
                     self.arm.JointCtrl(*units.rad_to_joint_raw(hold_pos[:6]))
+                return True
+            return False
         except Exception:
             logger.exception("Failed to send safe_stop hold command to %s arm", self.config.name)
+            return False
 
     def set_teaching_input_role(self) -> None:
         arm = self.ensure_connected()
