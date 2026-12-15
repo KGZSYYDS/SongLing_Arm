@@ -30,6 +30,7 @@ from piperx_toolkit.deploy.policy_runner import (
     PolicyRunner,
     default_images,
     default_state,
+    execute_action_with_interpolation,
     predict_with_policy,
     split_bimanual_action,
 )
@@ -140,6 +141,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="How env interprets each 7-dim arm command.",
     )
     control.add_argument("--hz", type=float, default=30.0, help="Main control loop frequency (match 30 Hz training data).")
+    control.add_argument(
+        "--interp-substeps",
+        type=int,
+        default=1,
+        help="Sub-step linear interpolation count within each control tick for absolute_joint (e.g. 5 => 150 Hz at 30 Hz loop, zero phase lag).",
+    )
     control.add_argument("--duration", type=float, default=0.0, help="Run time in seconds. 0 = until Ctrl+C.")
     control.add_argument("--max-steps", type=int, default=None, help="Maximum control steps.")
     control.add_argument(
@@ -227,6 +234,8 @@ def _apply_desktop_config(
 def build_env_config(args: argparse.Namespace, *, port_resolver=None) -> DualPiperXEnvConfig:
     if not math.isfinite(args.hz) or args.hz <= 0:
         raise ValueError(f"--hz 必须为正有限数，当前为 {args.hz!r}")
+    if int(getattr(args, "interp_substeps", 1)) < 1:
+        raise ValueError(f"--interp-substeps 必须 >= 1，当前为 {args.interp_substeps!r}")
     config = load_env_config(args.config, backend=args.backend, camera_backend=args.camera_backend)
     if args.desktop_config:
         _apply_desktop_config(
@@ -431,18 +440,28 @@ def run_timing_profile(
             if smoother is not None:
                 action = smoother.filter(action, obs, previous_action)
 
+            step_deadline = next_tick + dt
             control_t0 = time.monotonic()
             if args.execute:
                 if not args.allow_teaching_mode and hasattr(env, "guard_can_accept_motion"):
                     env.guard_can_accept_motion()
                 if hasattr(env, "check_cameras_healthy"):
                     env.check_cameras_healthy()
-                env.step(action, action_mode=args.action_mode, return_observation=False)
+                execute_action_with_interpolation(
+                    env,
+                    action,
+                    obs=obs,
+                    previous_action=previous_action,
+                    action_mode=args.action_mode,
+                    step_dt=dt,
+                    interp_substeps=int(getattr(args, "interp_substeps", 1)),
+                    step_deadline=step_deadline,
+                )
             control_ms = (time.monotonic() - control_t0) * 1000.0
 
             now = time.monotonic()
             elapsed_s = now - loop_t0
-            next_tick += dt
+            next_tick = step_deadline
             sleep_s = next_tick - now
             if sleep_s < 0.0:
                 overrun_count += 1
@@ -537,7 +556,8 @@ def main() -> None:
         )
         print(
             f"action_mode={args.action_mode} chunk_size={args.chunk_size} "
-            f"exec_chunk_size={effective_exec_chunk} hz={args.hz} speed_ratio={env_cfg.speed_ratio} "
+            f"exec_chunk_size={effective_exec_chunk} hz={args.hz} interp_substeps={args.interp_substeps} "
+            f"speed_ratio={env_cfg.speed_ratio} "
             f"host={args.host}:{args.port} smooth={'off' if smoother is None else 'on'} "
             f"async_prefetch={prefetch_desc}"
         )
@@ -558,6 +578,7 @@ def main() -> None:
                 smooth_actions=smoother is not None,
                 execute=args.execute,
                 print_every=args.print_every,
+                interp_substeps=args.interp_substeps,
             )
             runner.run(max_steps=max_steps)
     except KeyboardInterrupt:

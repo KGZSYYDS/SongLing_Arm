@@ -198,6 +198,80 @@ def _read_observation(env: Any, *, include_camera: bool) -> dict[str, np.ndarray
         return env.get_observation()
 
 
+def execute_action_with_interpolation(
+    env: Any,
+    action: dict[str, np.ndarray | None],
+    *,
+    obs: dict[str, np.ndarray],
+    previous_action: dict[str, np.ndarray | None] | None,
+    action_mode: str,
+    step_dt: float,
+    interp_substeps: int = 1,
+    cancel_wait_fn: Callable[[float], bool] | None = None,
+    step_deadline: float | None = None,
+) -> bool:
+    """在单控制周期内对 absolute_joint 执行零相位 14 维同步微步插值下发。
+
+    返回 True 表示本拍下发完成，False 表示微步等待期间收到外部取消信号。
+    """
+    substeps = int(interp_substeps)
+    if substeps <= 1 or action_mode != "absolute_joint":
+        env.step(action, action_mode=action_mode, return_observation=False)
+        return True
+
+    t0 = time.monotonic()
+    if step_deadline is not None:
+        budget = min(float(step_dt), max(0.0, float(step_deadline) - t0))
+    else:
+        budget = max(0.0, float(step_dt))
+
+    # 剩余时间不足以拆出多个有效微步时，直接发送最终目标避免拖慢主频
+    if budget < 0.004:
+        env.step(action, action_mode=action_mode, return_observation=False)
+        return True
+
+    starts: dict[str, np.ndarray | None] = {"left": None, "right": None}
+    targets: dict[str, np.ndarray | None] = {"left": None, "right": None}
+    for side in ("left", "right"):
+        tgt = action.get(side)
+        if tgt is None:
+            continue
+        tgt_arr = np.asarray(tgt, dtype=np.float32).reshape(-1)
+        targets[side] = tgt_arr
+        prev_val = previous_action.get(side) if previous_action is not None else None
+        if prev_val is not None:
+            starts[side] = np.asarray(prev_val, dtype=np.float32).reshape(-1)
+        elif f"{side}_joint_pos" in obs and obs[f"{side}_joint_pos"] is not None:
+            starts[side] = np.asarray(obs[f"{side}_joint_pos"], dtype=np.float32).reshape(-1)
+        else:
+            starts[side] = tgt_arr
+
+    sub_dt = budget / float(substeps)
+    for k in range(1, substeps + 1):
+        frac = float(k) / float(substeps)
+        frame_action: dict[str, np.ndarray | None] = {"left": None, "right": None}
+        for side in ("left", "right"):
+            tgt_arr = targets[side]
+            if tgt_arr is None:
+                continue
+            if k == substeps:
+                frame_action[side] = tgt_arr.copy()
+            else:
+                start_arr = starts[side]
+                assert start_arr is not None
+                frame_action[side] = (start_arr + frac * (tgt_arr - start_arr)).astype(np.float32)
+        env.step(frame_action, action_mode=action_mode, return_observation=False)
+        if k < substeps:
+            wait_s = (t0 + k * sub_dt) - time.monotonic()
+            if wait_s > 0.0:
+                if cancel_wait_fn is not None:
+                    if cancel_wait_fn(wait_s):
+                        return False
+                else:
+                    time.sleep(wait_s)
+    return True
+
+
 class PolicyRunner:
     def __init__(
         self,
@@ -211,9 +285,12 @@ class PolicyRunner:
         smooth_actions: bool = True,
         execute: bool = True,
         print_every: int = 0,
+        interp_substeps: int = 1,
     ):
         if not math.isfinite(hz) or hz <= 0.0:
             raise ValueError(f"hz must be positive and finite, got {hz!r}")
+        if int(interp_substeps) < 1:
+            raise ValueError(f"interp_substeps must be >= 1, got {interp_substeps!r}")
         self.env = env
         self.policy = policy
         self.action_mode = action_mode
@@ -233,6 +310,7 @@ class PolicyRunner:
             self.smoother = None
         self.execute = execute
         self.print_every = print_every
+        self.interp_substeps = int(interp_substeps)
         self.overrun_count = 0
 
     def run(self, max_steps: int | None = None) -> None:
@@ -260,13 +338,23 @@ class PolicyRunner:
                     self.env.validate_action(action, action_mode=self.action_mode)
                 if self.smoother is not None:
                     action = self.smoother.filter(action, obs, previous_action)
+                step_deadline = next_tick + dt
                 if self.execute:
                     # 推理返回后、真机下发前再次复查机械臂模式/错误状态与相机健康，封堵推理窗口内的状态变化
                     if self.guard_motion_mode and hasattr(self.env, "guard_can_accept_motion"):
                         self.env.guard_can_accept_motion()
                     if hasattr(self.env, "check_cameras_healthy"):
                         self.env.check_cameras_healthy()
-                    self.env.step(action, action_mode=self.action_mode, return_observation=False)
+                    execute_action_with_interpolation(
+                        self.env,
+                        action,
+                        obs=obs,
+                        previous_action=previous_action,
+                        action_mode=self.action_mode,
+                        step_dt=dt,
+                        interp_substeps=self.interp_substeps,
+                        step_deadline=step_deadline,
+                    )
                 if self.print_every > 0 and (step == 0 or (step + 1) % self.print_every == 0):
                     left = action["left"]
                     right = action["right"]
@@ -277,7 +365,7 @@ class PolicyRunner:
                     )
                 previous_action = action
                 step += 1
-                next_tick += dt
+                next_tick = step_deadline
                 now = time.monotonic()
                 sleep_s = next_tick - now
                 if sleep_s > 0.0:

@@ -768,6 +768,85 @@ class DeploySafetyFaultInjectionTests(unittest.TestCase):
             env.close()
             self.assertTrue(any(call.args == (env.close,) for call in mock_unreg.call_args_list))
 
+    def test_zero_phase_substep_interpolation_accuracy_and_cancel(self):
+        from piperx_toolkit.deploy.policy_runner import execute_action_with_interpolation
+
+        sent: list[dict[str, np.ndarray | None]] = []
+
+        class _RecordEnv:
+            def step(self, action, action_mode="absolute_joint", return_observation=False):
+                sent.append(
+                    {
+                        "left": action["left"].copy() if action["left"] is not None else None,
+                        "right": action["right"].copy() if action["right"] is not None else None,
+                    }
+                )
+
+        env = _RecordEnv()
+        obs = {
+            "left_joint_pos": np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01], dtype=np.float32),
+            "right_joint_pos": np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.06], dtype=np.float32),
+        }
+        target = {
+            "left": np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.06], dtype=np.float32),
+            "right": np.array([-0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01], dtype=np.float32),
+        }
+
+        # 1. 5 个微步必须等距线性递增且第 5 步精确到达原目标（含 6 轴和夹爪，零相位误差）
+        t0 = time.monotonic()
+        completed = execute_action_with_interpolation(
+            env,
+            target,
+            obs=obs,
+            previous_action=None,
+            action_mode="absolute_joint",
+            step_dt=0.025,
+            interp_substeps=5,
+            step_deadline=t0 + 0.025,
+        )
+        self.assertTrue(completed)
+        self.assertEqual(len(sent), 5)
+        for idx, frac in enumerate((0.2, 0.4, 0.6, 0.8, 1.0)):
+            self.assertAlmostEqual(float(sent[idx]["left"][0]), 0.05 * frac, places=5)
+            self.assertAlmostEqual(float(sent[idx]["left"][6]), 0.01 + 0.05 * frac, places=5)
+            self.assertAlmostEqual(float(sent[idx]["right"][0]), -0.05 * frac, places=5)
+            self.assertAlmostEqual(float(sent[idx]["right"][6]), 0.06 - 0.05 * frac, places=5)
+        # 最后一步必须精确无误差命中 target
+        np.testing.assert_array_equal(sent[-1]["left"], target["left"])
+        np.testing.assert_array_equal(sent[-1]["right"], target["right"])
+
+        # 2. 剩余时间不足（已临近 deadline）直接单发目标，不拖慢主循环
+        sent.clear()
+        completed_tight = execute_action_with_interpolation(
+            env,
+            target,
+            obs=obs,
+            previous_action=None,
+            action_mode="absolute_joint",
+            step_dt=0.033,
+            interp_substeps=5,
+            step_deadline=time.monotonic() + 0.001,
+        )
+        self.assertTrue(completed_tight)
+        self.assertEqual(len(sent), 1)
+        np.testing.assert_array_equal(sent[0]["left"], target["left"])
+
+        # 3. 微步等待期间 cancel_wait_fn 返回 True 时必须立刻中止下发
+        sent.clear()
+        completed_cancel = execute_action_with_interpolation(
+            env,
+            target,
+            obs=obs,
+            previous_action=None,
+            action_mode="absolute_joint",
+            step_dt=0.05,
+            interp_substeps=5,
+            cancel_wait_fn=lambda _s: True,
+            step_deadline=time.monotonic() + 0.05,
+        )
+        self.assertFalse(completed_cancel)
+        self.assertEqual(len(sent), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

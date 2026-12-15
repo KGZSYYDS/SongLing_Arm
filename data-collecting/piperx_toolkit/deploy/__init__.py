@@ -1,5 +1,10 @@
 from piperx_toolkit.deploy.openpi_remote import OpenPIRemotePolicy
-from piperx_toolkit.deploy.policy_runner import ActionLimiter, BimanualActionSmoother, PolicyRunner
+from piperx_toolkit.deploy.policy_runner import (
+    ActionLimiter,
+    BimanualActionSmoother,
+    PolicyRunner,
+    execute_action_with_interpolation,
+)
 from piperx_toolkit.deploy.preflight import (
     REQUIRED_CAMERAS,
     apply_desktop_config,
@@ -15,6 +20,7 @@ __all__ = [
     "BimanualActionSmoother",
     "OpenPIRemotePolicy",
     "PolicyRunner",
+    "execute_action_with_interpolation",
     "REQUIRED_CAMERAS",
     "apply_desktop_config",
     "check_required_cameras_present",
