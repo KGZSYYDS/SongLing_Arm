@@ -352,6 +352,13 @@ def execute_chunk_steps(
         if hasattr(env, "validate_action"):
             env.validate_action(action, action_mode=args.action_mode)
         if idx == 0 and check_first_step_diff:
+            # 首次实际下发前重新读取最新关节反馈，避免推理等待期间双臂发生位移仍用旧观测误放行
+            try:
+                live_obs = env.get_observation(include_arm=True, include_camera=False)
+            except TypeError:
+                live_obs = env.get_observation()
+            obs = dict(obs)
+            obs.update(live_obs)
             check_start_joint_diff(
                 obs,
                 action,

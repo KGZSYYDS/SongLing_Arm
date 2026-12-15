@@ -373,6 +373,11 @@ def execute_action_with_interpolation_ex(
                 gripper_max=gripper_max,
             )
 
+        # 组帧/限幅完成后、env.step() 紧前最后复检取消与任务超时，封堵中间耗时窗口
+        aborted = _abort_state()
+        if aborted is not None:
+            return aborted
+
         env.step(frame_action, action_mode=action_mode, return_observation=False)
 
         aborted = _abort_state()
@@ -407,7 +412,10 @@ def execute_action_with_interpolation_ex(
         aborted = _abort_state()
         if aborted is not None:
             return aborted
-        k = next_k
+        # 唤醒后按实际时刻重新对齐槽位，防止系统调度超时唤醒后连续补发多个过期微步
+        wake_elapsed = max(0.0, time.monotonic() - t0)
+        wake_slot = int(wake_elapsed // sub_dt) + 1
+        k = min(effective_substeps, max(next_k, wake_slot))
     return "completed"
 
 

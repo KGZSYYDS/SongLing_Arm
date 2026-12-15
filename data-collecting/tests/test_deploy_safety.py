@@ -1228,6 +1228,86 @@ class DeploySafetyFaultInjectionTests(unittest.TestCase):
         arm_can_fail.arm = _FailingCanSdkArm()
         self.assertFalse(arm_can_fail.safe_stop())
 
+        # 终审回归 5 (B1/B2/B6/B7 精确边界):
+        # 5a. 组帧/限幅期间发生取消或超时，env.step 紧前必须拦截且 0 发送
+        import piperx_toolkit.deploy.policy_runner as pr_mod
+
+        orig_clamp = pr_mod._clamp_substep_vector_to_measured
+        for mode_case in ("cancel", "timeout"):
+            sent_5a: list[int] = []
+            cancel_5a = threading.Event()
+            fake_now = [0.0]
+
+            def _clamp_trigger(*a, **kw):
+                if mode_case == "cancel":
+                    cancel_5a.set()
+                else:
+                    fake_now[0] = 0.011
+                return orig_clamp(*a, **kw)
+
+            with (
+                mock.patch.object(pr_mod, "time", SimpleNamespace(monotonic=lambda: fake_now[0], sleep=lambda s: None)),
+                mock.patch.object(pr_mod, "_clamp_substep_vector_to_measured", _clamp_trigger),
+            ):
+                st = pr_mod.execute_action_with_interpolation_ex(
+                    SimpleNamespace(step=lambda *_a, **_kw: sent_5a.append(1)),
+                    target,
+                    obs=obs,
+                    previous_action=None,
+                    action_mode="absolute_joint",
+                    step_dt=0.033,
+                    interp_substeps=5,
+                    cancel_check_fn=cancel_5a.is_set,
+                    step_deadline=0.033,
+                    task_deadline=0.010 if mode_case == "timeout" else 1.0,
+                )
+            self.assertEqual(st, "canceled" if mode_case == "cancel" else "timeout")
+            self.assertEqual(sent_5a, [])
+
+        # 5b. 等待唤醒漂移到 30ms 时必须直接跳到末帧，不能在 30ms 连续补发 2 帧
+        sent_5b: list[tuple[float, float]] = []
+        fake_t = [0.0]
+
+        def _wake_late(_s):
+            fake_t[0] = 0.030
+
+        with mock.patch.object(pr_mod, "time", SimpleNamespace(monotonic=lambda: fake_t[0], sleep=_wake_late)):
+            st_5b = pr_mod.execute_action_with_interpolation_ex(
+                SimpleNamespace(step=lambda a, **_kw: sent_5b.append((round(fake_t[0] * 1000, 1), round(float(a["left"][0]), 4)))),
+                target,
+                obs=obs,
+                previous_action=None,
+                action_mode="absolute_joint",
+                step_dt=0.033,
+                interp_substeps=5,
+                step_deadline=0.033,
+            )
+        self.assertEqual(st_5b, "completed")
+        self.assertEqual(len(sent_5b), 2)
+        self.assertEqual(sent_5b[-1][1], round(float(target["left"][0]), 4))
+
+        # 5c. deploy_openpi_bimanual_step 首次下发前必须重读最新关节反馈（旧 obs=0.0、实时 live=0.9 必须拦截）
+        live_drifted = {
+            "left_joint_pos": np.array([0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01], dtype=np.float32),
+            "right_joint_pos": np.zeros(7, dtype=np.float32),
+        }
+        drifted_steps = []
+        env_drift = SimpleNamespace(
+            get_observation=lambda **_kw: live_drifted,
+            step=lambda *_a, **_kw: drifted_steps.append("step"),
+        )
+        with self.assertRaisesRegex(RuntimeError, "偏差过大"):
+            step_mod.execute_chunk_steps(
+                env_drift,
+                np.zeros((1, 14), dtype=np.float32),
+                step_args,
+                smoother=None,
+                initial_obs=obs,
+                previous_action=None,
+                check_first_step_diff=True,
+            )
+        self.assertEqual(drifted_steps, [])
+
 
 if __name__ == "__main__":
     unittest.main()
