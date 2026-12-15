@@ -21,6 +21,10 @@ from piperx_toolkit.deploy.policy_runner import (
     default_state,
     split_bimanual_action,
 )
+from piperx_toolkit.deploy.preflight import (
+    check_required_cameras_present,
+    validate_execution_safety_flags,
+)
 from piperx_toolkit.utils.logging import setup_logging
 from deploy_openpi_bimanual import (
     ACTION_MODES,
@@ -459,17 +463,16 @@ def main() -> None:
         validate_server_contract(metadata or {}, args)
 
         env.connect()
-        if args.execute and args.backend == "sdk":
-            if args.allow_teaching_mode:
-                raise RuntimeError("实机单步执行禁止使用 --allow-teaching-mode 绕过模式检查")
-            if args.camera_backend == "mock":
-                raise RuntimeError("实机单步执行禁止使用 mock 相机")
+        validate_execution_safety_flags(
+            execute=bool(args.execute),
+            backend=str(args.backend),
+            camera_backend=str(args.camera_backend),
+            allow_teaching_mode=bool(args.allow_teaching_mode),
+        )
         if args.execute and not args.allow_teaching_mode:
             env.guard_can_accept_motion()
         if args.execute:
-            missing_cams = [c for c in ("front", "left_wrist", "right_wrist") if c not in env.cameras.cameras]
-            if missing_cams:
-                raise RuntimeError(f"实机单步执行缺少必需相机 {missing_cams}")
+            check_required_cameras_present(env)
             env.check_cameras_healthy()
             # 首帧干跑预检后再使能双臂
             pre_obs = env.get_observation(include_arm=True, include_camera=True)

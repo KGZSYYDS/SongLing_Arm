@@ -77,6 +77,8 @@ class DualPiperXEnv:
         if self._connected:
             return
         self._closed = False
+        atexit.unregister(self.close)
+        atexit.register(self.close)
         try:
             self.left_arm.connect()
             self.right_arm.connect()
@@ -110,6 +112,10 @@ class DualPiperXEnv:
         if self._closed:
             return
         self._closed = True
+        try:
+            atexit.unregister(self.close)
+        except Exception:
+            pass
         try:
             self.cameras.close()
         except Exception:

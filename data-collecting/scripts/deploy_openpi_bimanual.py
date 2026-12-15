@@ -33,7 +33,14 @@ from piperx_toolkit.deploy.policy_runner import (
     predict_with_policy,
     split_bimanual_action,
 )
-from piperx_toolkit.env.cameras import CameraConfig
+from piperx_toolkit.deploy.preflight import (
+    apply_desktop_config as _shared_apply_desktop_config,
+    check_required_cameras_present,
+    check_start_joint_diff,
+    compute_start_joint_diff,
+    validate_execution_safety_flags,
+    validate_server_contract as _shared_validate_server_contract,
+)
 from piperx_toolkit.env.dual_piper_env import DualPiperXEnvConfig, SmoothEEFConfig
 from piperx_toolkit.utils.config import load_env_config
 from piperx_toolkit.utils.logging import setup_logging
@@ -209,41 +216,12 @@ def _apply_desktop_config(
     camera_backend: str,
     port_resolver=None,
 ) -> DualPiperXEnvConfig:
-    from piperx_toolkit.can_input import socketcan_ports
-    from ui.device_mapping import arm_pairs, load_device_settings
-
-    settings = load_device_settings(Path(desktop_config_path))
-    if not settings:
-        raise FileNotFoundError(f"未找到或空的本机设备配置: {desktop_config_path}")
-
-    pairs = arm_pairs(settings)
-    ports = port_resolver() if port_resolver is not None else socketcan_ports()
-    for side in ("left", "right"):
-        if side in pairs:
-            port_key = pairs[side].port
-            resolved = ports.get(port_key, port_key)
-            if config.backend == "sdk" and port_key.startswith("usb-") and resolved == port_key:
-                raise RuntimeError(
-                    f"未找到 {side} 臂 USB-CAN 适配器 {port_key}（请检查连接并确认 can 接口已 up）"
-                )
-            setattr(config, f"{side}_can", resolved)
-
-    cameras = dict(config.cameras)
-    for cam in ("front", "left_wrist", "right_wrist"):
-        serial = settings.get(cam)
-        if serial:
-            base = config.cameras.get(cam)
-            cameras[cam] = CameraConfig(
-                name=cam,
-                backend=camera_backend,
-                device=str(serial) if camera_backend == "realsense" else (base.device if base else 0),
-                width=base.width if base else 640,
-                height=base.height if base else 480,
-                fps=base.fps if base else 30,
-                max_frame_age_s=base.max_frame_age_s if base else 0.5,
-            )
-    config.cameras = cameras
-    return config
+    return _shared_apply_desktop_config(
+        config,
+        desktop_config_path,
+        camera_backend=camera_backend,
+        port_resolver=port_resolver,
+    )
 
 
 def build_env_config(args: argparse.Namespace, *, port_resolver=None) -> DualPiperXEnvConfig:
@@ -279,49 +257,16 @@ def build_env_config(args: argparse.Namespace, *, port_resolver=None) -> DualPip
 
 def validate_server_contract(metadata: dict[str, Any], args: argparse.Namespace) -> None:
     """握手后核对服务端契约，避免空 metadata/单位/视角/动作维度/动作模式/prompt 失配直接下发真机。"""
-    if not metadata:
-        if args.execute:
-            raise ValueError("实机执行模式下服务端返回了空 metadata，无法核验夹爪/关节单位与动作契约，拒绝启动")
-        return
-    server_unit = metadata.get("gripper_unit")
-    if server_unit is not None:
-        if server_unit not in ("norm", "meter"):
-            raise ValueError(f"服务端声明了未知的 gripper_unit={server_unit!r}")
-        if server_unit != args.gripper_unit:
-            raise ValueError(
-                f"夹爪单位不匹配：服务端要求 gripper_unit={server_unit!r}，当前客户端为 {args.gripper_unit!r}。"
-                f"请显式传入 --gripper-unit {server_unit}"
-            )
-    elif args.execute:
-        raise ValueError("实机执行模式下服务端 metadata 缺少 gripper_unit，拒绝启动")
-    server_joint_unit = metadata.get("joint_unit")
-    if server_joint_unit is not None and server_joint_unit != "radian":
-        raise ValueError(f"关节单位不匹配：期望 'radian'，服务端声明为 {server_joint_unit!r}")
-    server_action_dim = metadata.get("action_dim")
-    if isinstance(server_action_dim, int) and server_action_dim > 0 and server_action_dim != args.action_dim:
-        raise ValueError(
-            f"动作维度不匹配：服务端声明 action_dim={server_action_dim}，当前客户端为 {args.action_dim}"
-        )
-    server_mode = metadata.get("action_mode")
-    if isinstance(server_mode, str) and server_mode and server_mode != args.action_mode:
-        raise ValueError(
-            f"动作模式不匹配：服务端声明 action_mode={server_mode!r}，当前客户端为 {args.action_mode!r}"
-        )
-    server_obs_fmt = metadata.get("observation_format")
-    if isinstance(server_obs_fmt, str) and server_obs_fmt and server_obs_fmt != args.observation_format:
-        raise ValueError(
-            f"观测格式不匹配：服务端要求 observation_format={server_obs_fmt!r}，当前客户端为 {args.observation_format!r}"
-        )
-    server_horizon = metadata.get("action_horizon")
-    if isinstance(server_horizon, int) and server_horizon > 0 and args.chunk_size > server_horizon:
-        raise ValueError(
-            f"--chunk-size ({args.chunk_size}) 超过服务端模型 action_horizon ({server_horizon})"
-        )
-    if metadata.get("engine") == "apxinf":
-        if not str(args.prompt or "").strip() and not bool(metadata.get("has_default_prompt")):
-            raise ValueError(
-                "APXinf 服务端未配置 --default-prompt 且客户端 --prompt 为空；请显式传入任务 --prompt"
-            )
+    _shared_validate_server_contract(
+        metadata,
+        execute=bool(args.execute),
+        gripper_unit=str(args.gripper_unit),
+        action_dim=int(args.action_dim),
+        action_mode=str(args.action_mode),
+        observation_format=str(args.observation_format),
+        chunk_size=int(args.chunk_size),
+        prompt=str(args.prompt or ""),
+    )
 
 
 def preflight_and_enable(
@@ -330,19 +275,18 @@ def preflight_and_enable(
     args: argparse.Namespace,
 ) -> bool:
     """严格按安全顺序执行起飞前检查：查模式与错误 → 查三路相机 → 无执行干跑校验输出 → 复查模式与相机 → 最后使能双臂。"""
-    if args.execute and args.backend == "sdk":
-        if args.allow_teaching_mode:
-            raise RuntimeError("实机执行模式（--execute --backend sdk）禁止使用 --allow-teaching-mode 绕过安全检查")
-        if args.camera_backend == "mock":
-            raise RuntimeError("实机执行模式（--execute --backend sdk）禁止使用 mock 相机")
+    validate_execution_safety_flags(
+        execute=bool(args.execute),
+        backend=str(args.backend),
+        camera_backend=str(args.camera_backend),
+        allow_teaching_mode=bool(args.allow_teaching_mode),
+    )
 
     if args.execute and not args.allow_teaching_mode and hasattr(env, "guard_can_accept_motion"):
         env.guard_can_accept_motion()
 
     if args.execute:
-        missing_cams = [c for c in ("front", "left_wrist", "right_wrist") if c not in env.cameras.cameras]
-        if missing_cams:
-            raise RuntimeError(f"实机执行缺少必需相机 {missing_cams}，拒绝使能双臂")
+        check_required_cameras_present(env)
         if hasattr(env, "check_cameras_healthy"):
             env.check_cameras_healthy()
 
@@ -359,20 +303,15 @@ def preflight_and_enable(
         env._validate_action_for_mode(env._validate_action(split_action), mode)
 
     if args.action_mode == "absolute_joint":
-        diffs = []
-        for side in ("left", "right"):
-            pred = split_action[side]
-            cur = np.asarray(obs[f"{side}_joint_pos"], dtype=np.float32)
-            if pred is not None:
-                diffs.append(float(np.max(np.abs(pred[:6] - cur[:6]))))
-        max_diff = max(diffs) if diffs else 0.0
+        max_diff = compute_start_joint_diff(obs, split_action)
         print(f"Preflight dry-run OK: max_start_joint_diff={max_diff:.4f} rad ({math.degrees(max_diff):.1f} deg)")
-        if args.execute and args.max_start_joint_diff_rad > 0 and max_diff > args.max_start_joint_diff_rad:
-            raise RuntimeError(
-                f"首步预测关节目标与当前位姿偏差过大：{max_diff:.3f} rad ({math.degrees(max_diff):.1f}°) "
-                f"> 阈值 {args.max_start_joint_diff_rad:.3f} rad，拒绝使能双臂！"
-                "请先将双臂摆到合理起始位或显式调整 --max-start-joint-diff-rad"
-            )
+        check_start_joint_diff(
+            obs,
+            split_action,
+            execute=bool(args.execute),
+            action_mode=str(args.action_mode),
+            max_start_joint_diff_rad=float(args.max_start_joint_diff_rad),
+        )
 
     # 清空干跑留下的动作队列（不关底层连接），确保正式闭环第 1 步基于最新实时观测重新推理
     if hasattr(policy, "action_queue"):

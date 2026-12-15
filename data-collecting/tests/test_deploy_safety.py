@@ -635,6 +635,139 @@ class DeploySafetyFaultInjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "consistent CAN joint snapshot"):
             arm_tear.read_state()
 
+    def test_shared_preflight_module_and_atexit_cleanup(self):
+        import atexit
+        from piperx_toolkit.deploy.preflight import (
+            apply_desktop_config,
+            check_required_cameras_present,
+            check_start_joint_diff,
+            validate_execution_safety_flags,
+            validate_server_contract,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Path(tmp) / "desktop.json"
+            desktop.write_text(
+                json.dumps(
+                    {
+                        "front": "111111111111",
+                        "left": "usb-left:0x001",
+                        "right": "usb-right:0x002",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = DualPiperXEnvConfig(backend="sdk", camera_backend="realsense")
+            cfg.cameras["front"].max_frame_age_s = 0.25
+            cfg.cameras["left_wrist"].device = "keep-left-serial"
+            cfg.cameras["right_wrist"].device = "keep-right-serial"
+
+            # 1. 部分 desktop.json 相机配置只合并更新指定视角，不覆写其余相机且保留 max_frame_age_s
+            apply_desktop_config(
+                cfg,
+                desktop,
+                camera_backend="realsense",
+                port_resolver=lambda: {"usb-left": "can0", "usb-right": "can1"},
+            )
+            self.assertEqual(cfg.left_can, "can0")
+            self.assertEqual(cfg.right_can, "can1")
+            self.assertEqual(cfg.cameras["front"].device, "111111111111")
+            self.assertAlmostEqual(cfg.cameras["front"].max_frame_age_s, 0.25)
+            self.assertEqual(cfg.cameras["left_wrist"].device, "keep-left-serial")
+            self.assertEqual(cfg.cameras["right_wrist"].device, "keep-right-serial")
+
+            # 2. sdk 模式下 usb-* 解析失败必须立刻抛错
+            cfg_unresolved = DualPiperXEnvConfig(backend="sdk", camera_backend="realsense")
+            with self.assertRaisesRegex(RuntimeError, "USB-CAN"):
+                apply_desktop_config(
+                    cfg_unresolved,
+                    desktop,
+                    camera_backend="realsense",
+                    port_resolver=lambda: {},
+                )
+
+            # 3. sdk 模式下左右臂解析到同一个 CAN 必须拒收
+            cfg_dup = DualPiperXEnvConfig(backend="sdk", camera_backend="realsense")
+            with self.assertRaisesRegex(ValueError, "重复"):
+                apply_desktop_config(
+                    cfg_dup,
+                    desktop,
+                    camera_backend="realsense",
+                    port_resolver=lambda: {"usb-left": "can0", "usb-right": "can0"},
+                )
+
+        # 4. 服务端契约严格校验
+        with self.assertRaisesRegex(ValueError, "空 metadata"):
+            validate_server_contract(
+                {},
+                execute=True,
+                gripper_unit="meter",
+                action_dim=14,
+                action_mode="absolute_joint",
+                observation_format="aloha",
+                chunk_size=25,
+                prompt="pick",
+            )
+        with self.assertRaisesRegex(ValueError, "joint_unit|关节单位"):
+            validate_server_contract(
+                {"gripper_unit": "meter", "joint_unit": "degree"},
+                execute=True,
+                gripper_unit="meter",
+                action_dim=14,
+                action_mode="absolute_joint",
+                observation_format="aloha",
+                chunk_size=25,
+                prompt="pick",
+            )
+        with self.assertRaisesRegex(ValueError, "action_horizon"):
+            validate_server_contract(
+                {"gripper_unit": "meter", "action_horizon": 20},
+                execute=True,
+                gripper_unit="meter",
+                action_dim=14,
+                action_mode="absolute_joint",
+                observation_format="aloha",
+                chunk_size=25,
+                prompt="pick",
+            )
+
+        # 5. 首步位姿偏差与实机标志检查
+        obs = {
+            "left_joint_pos": np.zeros(7, dtype=np.float32),
+            "right_joint_pos": np.zeros(7, dtype=np.float32),
+        }
+        big_action = {
+            "left": np.array([0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.02], dtype=np.float32),
+            "right": np.zeros(7, dtype=np.float32),
+        }
+        with self.assertRaisesRegex(RuntimeError, "偏差过大"):
+            check_start_joint_diff(
+                obs,
+                big_action,
+                execute=True,
+                action_mode="absolute_joint",
+                max_start_joint_diff_rad=0.5,
+            )
+        with self.assertRaisesRegex(RuntimeError, "mock"):
+            validate_execution_safety_flags(
+                execute=True,
+                backend="sdk",
+                camera_backend="mock",
+                allow_teaching_mode=False,
+            )
+        check_required_cameras_present(
+            SimpleNamespace(cameras=SimpleNamespace(cameras={"front": None, "left_wrist": None, "right_wrist": None}))
+        )
+        with self.assertRaisesRegex(RuntimeError, "缺少必需相机"):
+            check_required_cameras_present(SimpleNamespace(cameras=SimpleNamespace(cameras={"front": None})))
+
+        # 6. DualPiperXEnv.close() 必须调用 atexit.unregister 防止长生命周期进程泄漏
+        with mock.patch.object(atexit, "unregister", wraps=atexit.unregister) as mock_unreg:
+            env = DualPiperXEnv(DualPiperXEnvConfig(backend="mock", camera_backend="mock"), auto_connect=False)
+            env.connect()
+            env.close()
+            self.assertTrue(any(call.args == (env.close,) for call in mock_unreg.call_args_list))
+
 
 if __name__ == "__main__":
     unittest.main()
