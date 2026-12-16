@@ -77,7 +77,7 @@ class TestCompatShimsAndPolicies(unittest.TestCase):
         act_live = _load("shim_act_live", REPO_ROOT / "act/live_inference_windows.py")
         self.assertTrue(hasattr(act_live, "ACTLiveInference"))
 
-    def test_legacy_config_path_redirects_to_deploy_configs(self) -> None:
+    def test_legacy_config_path_redirects_only_explicit_legacy_prefix(self) -> None:
         from piperx_toolkit.utils.config import load_env_config
 
         cfg = load_env_config(
@@ -87,6 +87,87 @@ class TestCompatShimsAndPolicies(unittest.TestCase):
         )
         self.assertEqual(cfg.backend, "mock")
         self.assertIn("front", cfg.cameras)
+
+        # Non-legacy nonexistent config path MUST fail loudly instead of silently loading default can0/can1
+        with self.assertRaises(FileNotFoundError):
+            load_env_config(
+                str(REPO_ROOT / "custom_station" / "configs" / "dual_piperx.yaml"),
+                backend="mock",
+                camera_backend="mock",
+            )
+
+    def test_act_client_enforces_recv_timeout_and_resets_queue_cleanly(self) -> None:
+        import threading
+        from openpi_client import msgpack_numpy
+        from websockets.sync.server import serve
+        from policies.act.client import ActRemotePolicy
+
+        stall = threading.Event()
+
+        def stalling_act_server(ws):
+            ws.send(
+                msgpack_numpy.packb(
+                    {
+                        "model_type": "act",
+                        "action_horizon": 50,
+                        "joint_unit": "radian",
+                        "gripper_unit": "meter",
+                        "image_size": [240, 320],
+                    }
+                )
+            )
+            ws.recv()
+            stall.wait(timeout=3.0)
+
+        with serve(stalling_act_server, "127.0.0.1", 0) as server:
+            port = server.socket.getsockname()[1]
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+            try:
+                policy = ActRemotePolicy(host="127.0.0.1", port=port, infer_timeout_s=0.15)
+                imgs = {
+                    "front": np.zeros((64, 64, 3), dtype=np.uint8),
+                    "left_wrist": np.zeros((64, 64, 3), dtype=np.uint8),
+                    "right_wrist": np.zeros((64, 64, 3), dtype=np.uint8),
+                }
+                with self.assertRaises(TimeoutError):
+                    policy.predict(imgs, np.zeros(14, dtype=np.float32))
+                policy.close()
+            finally:
+                stall.set()
+                server.shutdown()
+                th.join(timeout=2)
+
+        # Verify action_queue alias & reset() share exact same underlying queue
+        class _TwoStepWs:
+            def get_server_metadata(self):
+                return {
+                    "model_type": "act",
+                    "action_horizon": 50,
+                    "joint_unit": "radian",
+                    "gripper_unit": "meter",
+                    "image_size": [240, 320],
+                }
+
+            def infer(self, _obs):
+                rows = np.zeros((50, 14), dtype=np.float32)
+                rows[0, 0] = 0.1
+                rows[1, 0] = 0.2
+                return {"actions": rows}
+
+        p2 = ActRemotePolicy(client=_TwoStepWs(), exec_chunk_size=10)
+        imgs = {
+            "front": np.zeros((64, 64, 3), dtype=np.uint8),
+            "left_wrist": np.zeros((64, 64, 3), dtype=np.uint8),
+            "right_wrist": np.zeros((64, 64, 3), dtype=np.uint8),
+        }
+        first = p2.predict(imgs, np.zeros(14, dtype=np.float32))
+        self.assertAlmostEqual(float(first[0]), 0.1, places=5)
+        self.assertGreater(len(p2.action_queue), 0)
+        p2.action_queue.clear()
+        self.assertTrue(p2.needs_images())
+        after_clear = p2.predict(imgs, np.zeros(14, dtype=np.float32))
+        self.assertAlmostEqual(float(after_clear[0]), 0.1, places=5)
 
     def test_shared_act_client_packs_canonical_keys_and_validates_contract(self) -> None:
         from policies.act.client import ActRemotePolicy, pack_act_observation, validate_act_server_metadata

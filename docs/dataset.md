@@ -44,7 +44,7 @@
 
 ## 四、WebSocket 推理服务端严格握手契约
 
-任何策略服务端在 WebSocket 建连握手时必须返回以下 **6 项必需 metadata**，实机预检（`piperx_toolkit/deploy/preflight.py`）缺失或任一不匹配即拒绝使能机械臂：
+统一 Linux 实机预检（`piperx_toolkit/deploy/preflight.py` 与 Robonix `VlaRunManager`）要求策略服务端在 WebSocket 建连握手时返回以下 **6 项必需 metadata**，缺失或任一不匹配即拒绝使能机械臂（注：Partner A 的 Windows 独立脚本 `deploy/windows/live_inference_act.py` 沿用其自身子集校验 `model_type`/`action_horizon`/`joint_unit`/`gripper_unit`/`image_size`）：
 
 ```json
 {

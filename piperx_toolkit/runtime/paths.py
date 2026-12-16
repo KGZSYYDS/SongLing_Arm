@@ -39,7 +39,7 @@ def default_env_config(repo_root: Path | None = None, name: str = "dual_piperx.y
 
 
 def resolve_legacy_config_path(path: str | Path) -> Path:
-    """Transparently redirect legacy `data-collecting/configs/<name>` paths to `deploy/configs/<name>`."""
+    """Transparently redirect ONLY explicit legacy `data-collecting/configs/<name>` paths to `deploy/configs/<name>`."""
     p = Path(path)
     if p.exists():
         return p
@@ -49,11 +49,6 @@ def resolve_legacy_config_path(path: str | Path) -> Path:
             candidate = Path(*parts[:idx], "deploy", "configs", *parts[idx + 2 :])
             if candidate.exists():
                 return candidate
-    root = find_repo_root()
-    if p.name:
-        candidate = root / "deploy" / "configs" / p.name
-        if candidate.is_file() and "configs" in parts:
-            return candidate
     return p
 
 

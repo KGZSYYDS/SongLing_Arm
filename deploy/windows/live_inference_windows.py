@@ -385,6 +385,7 @@ def main(argv=None, *, defaults=None, runtime_class=LiveInference):
     parser.add_argument('--output', type=Path, default=ROOT/'.work/live-inference')
     parser.add_argument('--headless', action='store_true')
     parser.add_argument('--duration', type=float, default=15)
+    parser.add_argument('--max-steps', type=int, default=0, help='Maximum inference steps in headless mode (0 = unlimited)')
     parser.add_argument('--inference-hz', type=float, default=0., help='Maximum inference request rate; zero means no pacing')
     parser.add_argument('--policy-label', default='VLA')
     parser.add_argument('--log-directory', type=Path)
@@ -411,9 +412,11 @@ def main(argv=None, *, defaults=None, runtime_class=LiveInference):
         raise
     try:
         if args.headless:
-            deadline = time.monotonic()+args.duration
+            deadline = time.monotonic() + args.duration
             while time.monotonic() < deadline:
-                time.sleep(.2)
+                if args.max_steps > 0 and runtime.count >= args.max_steps:
+                    break
+                time.sleep(0.05)
             print('SOURCES', json.dumps(runtime.session.monitor.snapshot()['sources'], ensure_ascii=True), flush=True)
             if runtime.count == 0:
                 raise RuntimeError('No synchronized real hardware inference completed: '+runtime.error)

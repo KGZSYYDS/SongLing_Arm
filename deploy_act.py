@@ -8,11 +8,11 @@ import sys
 def main():
     sys.dont_write_bytecode = True
     from piper_debug import SONGLING_PYTHON
-    from deploy_policy import DeploymentAlreadyRunning, deployment_args, deployment_lock
+    from deploy_policy import DeploymentAlreadyRunning, _run_forwarded, deployment_args, deployment_lock
 
     script = Path(__file__).resolve()
     if SONGLING_PYTHON.is_file() and Path(sys.prefix).resolve() != SONGLING_PYTHON.parent.resolve():
-        return subprocess.run([str(SONGLING_PYTHON), "-B", str(script), *sys.argv[1:]]).returncode
+        return _run_forwarded([str(SONGLING_PYTHON), "-B", str(script), *sys.argv[1:]])
     try:
         with deployment_lock(script.parent / ".work/policy-control.lock"):
             spec = importlib.util.spec_from_file_location("songling_act_live", script.parent / "deploy/windows/live_inference_act.py")

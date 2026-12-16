@@ -10,12 +10,22 @@ import time
 HERE = Path(__file__).resolve().parent
 POLICY_ROOT = HERE.parent
 PROJECT = HERE.parents[2]
-DEFAULT_TRAINING = (
-    POLICY_ROOT / "training"
-    if (POLICY_ROOT / "training").exists()
-    else (PROJECT / "act_training" if (PROJECT / "act_training").exists()
-          else PROJECT.parent / "songling_training_act_30000steps")
-)
+def _resolve_default_training() -> Path:
+    candidates = (
+        POLICY_ROOT / "training",
+        PROJECT / "act_training",
+        PROJECT.parent / "songling_training_act_30000steps",
+    )
+    for cand in candidates:
+        if (cand / "upstream_act").is_dir():
+            return cand
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return POLICY_ROOT / "training"
+
+
+DEFAULT_TRAINING = _resolve_default_training()
 for _client_src in (
     PROJECT / "policies/openpi/packages/openpi-client/src",
     PROJECT / "vla/packages/openpi-client/src",

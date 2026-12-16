@@ -22,7 +22,7 @@ bash train.sh
 bash train.sh --resume models/act_piper_30k/last.pt
 ```
 
-产物输出在 `models/act_piper_30k/`，其中 `best.pt` 按验证集零潜变量 L1 选优，内置归一化统计。
+产物输出在 `policies/act/training/models/act_piper_30k/`，其中 `best.pt` 按验证集零潜变量 L1 选优，内置归一化统计。
 
 ---
 
@@ -30,9 +30,9 @@ bash train.sh --resume models/act_piper_30k/last.pt
 
 ```bash
 cd modules/SongLing_Arm
-# 直接启动服务
+# 直接启动服务（指向实际训练产物 best.pt，或已复制到根目录 models/act_piper_30k/best.pt 的发布副本）
 python policies/act/serving/serve_act.py \
-  --checkpoint models/act_piper_30k/best.pt \
+  --checkpoint policies/act/training/models/act_piper_30k/best.pt \
   --host 0.0.0.0 --port 8002
 
 # 或只读网络往返延迟测试（不连接机械臂）

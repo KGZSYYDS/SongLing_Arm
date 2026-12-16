@@ -90,6 +90,50 @@ def pack_act_observation(
     return payload
 
 
+class _TimedMsgpackWsClient:
+    """Timeout-bounded WebSocket msgpack transport so stalled ACT servers cannot block safe_stop."""
+
+    def __init__(self, host: str, port: int, *, timeout_s: float = 5.0) -> None:
+        ensure_repo_paths()
+        from openpi_client import msgpack_numpy
+        from websockets.sync.client import connect
+
+        self._msgpack = msgpack_numpy
+        self._timeout_s = max(0.05, float(timeout_s))
+        uri = host if host.startswith("ws") else f"ws://{host}:{int(port)}"
+        self._ws = connect(
+            uri,
+            compression=None,
+            max_size=16 * 1024 * 1024,
+            open_timeout=self._timeout_s,
+            close_timeout=min(2.0, self._timeout_s),
+        )
+        raw_meta = self._ws.recv(timeout=self._timeout_s)
+        if isinstance(raw_meta, str):
+            raise RuntimeError(f"ACT server rejected handshake: {raw_meta}")
+        meta = self._msgpack.unpackb(raw_meta)
+        self._metadata = dict(meta) if isinstance(meta, dict) else {}
+
+    def get_server_metadata(self) -> dict[str, Any]:
+        return dict(self._metadata)
+
+    def infer(self, obs: dict[str, Any]) -> dict[str, Any]:
+        self._ws.send(self._msgpack.packb(obs))
+        response = self._ws.recv(timeout=self._timeout_s)
+        if isinstance(response, str):
+            raise RuntimeError(f"ACT server error: {response}")
+        decoded = self._msgpack.unpackb(response)
+        if not isinstance(decoded, dict):
+            raise RuntimeError(f"ACT server returned unexpected payload type: {type(decoded).__name__}")
+        return decoded
+
+    def close(self) -> None:
+        try:
+            self._ws.close()
+        except Exception:
+            pass
+
+
 class ActRemotePolicy:
     """WebSocket client matching `policies/act/serving/serve_act.py` exact wire protocol."""
 
@@ -100,17 +144,16 @@ class ActRemotePolicy:
         port: int = 8002,
         prompt: str = "",
         exec_chunk_size: int = 15,
+        infer_timeout_s: float = 5.0,
         client: Any | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
         self.prompt = prompt
         self.exec_chunk_size = max(1, int(exec_chunk_size))
+        self.infer_timeout_s = max(0.05, float(infer_timeout_s))
         if client is None:
-            ensure_repo_paths()
-            from openpi_client import websocket_client_policy
-
-            client = websocket_client_policy.WebsocketClientPolicy(host=self.host, port=self.port)
+            client = _TimedMsgpackWsClient(self.host, self.port, timeout_s=self.infer_timeout_s)
         self._client = client
         metadata = {}
         if hasattr(self._client, "get_server_metadata"):
@@ -121,6 +164,8 @@ class ActRemotePolicy:
             self._image_size = (240, 320)
         self._metadata = dict(metadata)
         self._queue: list[np.ndarray] = []
+        # Expose `action_queue` alias so shared runners clearing either `reset()` or `action_queue` stay in sync.
+        self.action_queue = self._queue
 
     def get_server_metadata(self) -> dict[str, Any]:
         return dict(self._metadata)
@@ -146,7 +191,7 @@ class ActRemotePolicy:
             arr = np.asarray(actions, dtype=np.float32)
             if arr.ndim != 2 or arr.shape[1] < 14 or not np.isfinite(arr).all():
                 raise RuntimeError(f"ACT server returned invalid actions shape/values: {arr.shape}")
-            self._queue = [row.copy() for row in arr[: self.exec_chunk_size]]
+            self._queue.extend(row.copy() for row in arr[: self.exec_chunk_size])
         return self._queue.pop(0)
 
     def close(self) -> None:

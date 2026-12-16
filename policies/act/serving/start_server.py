@@ -38,24 +38,47 @@ def main():
         if digest(tmp) != source_hash:
             raise RuntimeError("ACT checkpoint copy verification failed")
         os.replace(tmp, target)
-    pidfile = report_dir / "server.pid"
-    if pidfile.exists():
-        pid = int(pidfile.read_text().strip())
+    for pidfile in (report_dir / "server.pid", PROJECT / "act" / "reports" / "server.pid"):
+        if not pidfile.exists():
+            continue
+        try:
+            pid = int(pidfile.read_text().strip())
+        except ValueError:
+            continue
         proc = Path(f"/proc/{pid}")
         if proc.exists():
-            if b"serve_act.py" not in (proc/"cmdline").read_bytes() or (proc/"cwd").resolve() != HERE:
+            cmdline = (proc / "cmdline").read_bytes()
+            proc_cwd = (proc / "cwd").resolve()
+            allowed_cwds = {HERE.resolve(), (PROJECT / "act").resolve()}
+            if b"serve_act.py" not in cmdline or proc_cwd not in allowed_cwds:
                 raise RuntimeError(f"PID {pid} does not belong to this ACT service")
             os.kill(pid, signal.SIGTERM)
             for _ in range(50):
                 if not proc.exists():
                     break
-                time.sleep(.1)
-    with open(report_dir/"server.log", "ab", buffering=0) as log:
-        process = subprocess.Popen([str(TRAINING/".venv/bin/python"), "-u", str(HERE/"serve_act.py"),
-                                    "--training-root", str(TRAINING), "--checkpoint", str(target)],
-                                   cwd=HERE, stdin=subprocess.DEVNULL, stdout=log,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
-    pidfile.write_text(str(process.pid)+"\n")
+                time.sleep(0.1)
+    with open(report_dir / "server.log", "ab", buffering=0) as log:
+        process = subprocess.Popen(
+            [
+                str(TRAINING / ".venv/bin/python"),
+                "-u",
+                str(HERE / "serve_act.py"),
+                "--training-root",
+                str(TRAINING),
+                "--checkpoint",
+                str(target),
+            ],
+            cwd=HERE,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    time.sleep(0.3)
+    rc = process.poll()
+    if rc is not None:
+        raise RuntimeError(f"ACT server exited immediately during startup (rc={rc}); check {report_dir / 'server.log'}")
+    (report_dir / "server.pid").write_text(str(process.pid) + "\n")
     manifest = {"source":str(source), "checkpoint":str(target), "sha256":source_hash,
                 "pid":process.pid, "endpoint":"ws://172.28.150.213:8002"}
     (report_dir/"deployment.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

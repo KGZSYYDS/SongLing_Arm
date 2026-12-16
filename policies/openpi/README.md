@@ -40,6 +40,9 @@ python policies/openpi/scripts/fetch_pretrained.py
 ## 三、云端微调（多卡 FSDP / 单卡 LoRA）
 
 ```bash
+# 先指定已准备好的训练数据目录（train_cloud.sh 必需）
+export PIPER_DATASET="$PWD/policies/openpi/data/plate_transfer_v1"
+
 # 全参数训练示例（多卡用 --fsdp-devices 分片，batch 需整除卡数）
 bash policies/openpi/scripts/train_cloud.sh pi05_piper_full \
   --exp-name plate_transfer_v1_full --num-train-steps 5000 --batch-size 32
