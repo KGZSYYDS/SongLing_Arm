@@ -18,8 +18,11 @@ def main():
         return subprocess.run([str(SONGLING_PYTHON), "-B", str(launcher), *sys.argv[1:]]).returncode
 
     sys.dont_write_bytecode = True
+    for _p in (PROJECT_ROOT, PROJECT_ROOT.parent / "piper_sdk", PROJECT_ROOT / "piper_sdk"):
+        if _p.is_dir() and str(_p) not in sys.path:
+            sys.path.insert(0, str(_p))
     try:
-        from ui.piper_debug_ui import main as run_ui
+        from tools.ui.piper_debug_ui import main as run_ui
     except ImportError as error:
         from tkinter import messagebox
 

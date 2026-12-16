@@ -12,4 +12,4 @@
 
 当前训练适配器把关节角转换为弧度、夹爪宽度由毫米转换为米，以后一帧从臂反馈作为动作标签，生成 14 维状态/动作：`左臂六关节、左夹爪、右臂六关节、右夹爪`。JSON 示例中的零值和时间戳均为人为构造。`metadata.mock=true` 用来明确禁止该示例进入真实训练数据准备流程。
 
-权威实现见 `data-collecting/piperx_toolkit/sync_episode.py`、`sync_monitor.py` 和 `vla/src/openpi/training/piper_sqlite.py`。真实采集不会使用这里的固定时间戳或虚构帧号。
+权威实现见 `piperx_toolkit/sync_episode.py`、`piperx_toolkit/sync_monitor.py` 和 `policies/openpi/src/openpi/training/piper_sqlite.py`。真实采集不会使用这里的固定时间戳或虚构帧号。

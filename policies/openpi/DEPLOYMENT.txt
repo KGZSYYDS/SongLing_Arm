@@ -1,0 +1,33 @@
+PiPER 模型推理与同步轨迹平滑部署
+
+本机根目录启动：
+python deploy_policy.py
+
+模型服务：172.28.150.213:8001；模型权重不变。
+默认先以位置速度模式、5% 速度回零，两臂到位后开始推理。
+模型执行使用高跟随 0xAD，上位机将完整 14 维轨迹统一重定时到约 10°/s，再以约 50 Hz 同步下发。
+高跟随模式下 SDK 速度比例无效；10°/s 来自轨迹时标。
+左右臂和夹爪共用同一时间相位，不拼接不同预测帧。
+连续提交 25 行，后台预取最新结果；新预测不打断正在执行的已提交段。
+首次推理不盲跳未执行动作，接段按实际完成的模型行数对齐。
+段内 PCHIP 平滑、段间从上一段末值连续接续；夹爪扭矩 1 N·m。
+
+可配置：
+python deploy_policy.py --trajectory-speed-deg-s 10 --execution-rows 25 --output-hz 50
+
+回零按钮 / Ctrl+H：停模型后回零，完成后等待恢复。
+Esc / 停止 / 关窗：停发，清空执行段和待接替段，不发额外保持、失能、复位或模式指令。
+相机、设备映射、CAN 独立接收、后台诊断保存沿用原配置；不要求主臂在线，外部指令仅提示。
+
+日志：logs/deployment/日期时间-PID.log 与同名 .actions.jsonl。
+分析：python tools/diagnostics/analyze_policy_trace.py
+实机报告路径示例：vla/reports/coherent_trajectory_hardware_validation.json。
+
+服务器服务重启：
+ssh iml
+cd /home/iml/YK/songling_training_20261207/songling_training_lora_30000steps
+vla/.venv-infer/bin/python scripts/restart_policy_server.py
+
+服务器模型目录：models/pi05_piper_lora_30k/piper_20261202_lora_30k_run_20261207/29999/。
+本机预训练目录：models/pretrained/；服务器模型清单：models/remote_checkpoint.json。
+原训练 checkpoint 和优化器状态仍保留在服务器 vla/checkpoints/。
