@@ -15,12 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [
     str(ROOT),
     str(ROOT.parent / 'piper_sdk'),
-    str(ROOT / 'piper_sdk'),
     str(ROOT / '.work/live-inference-deps'),
     str(ROOT / 'policies/openpi/scripts'),
     str(ROOT / 'policies/openpi/packages/openpi-client/src'),
-    str(ROOT / 'vla/scripts'),
-    str(ROOT / 'vla/packages/openpi-client/src'),
 ]
 
 import numpy as np

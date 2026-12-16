@@ -20,7 +20,7 @@ Esc / 停止 / 关窗：停发，清空执行段和待接替段，不发额外�
 相机、设备映射、CAN 独立接收、后台诊断保存沿用原配置；不要求主臂在线，外部指令仅提示。
 
 日志：logs/deployment/日期时间-PID.log 与同名 .actions.jsonl。
-分析：python data-collecting/scripts/analyze_policy_trace.py
+分析：python tools/diagnostics/analyze_policy_trace.py
 实机报告路径示例：vla/reports/coherent_trajectory_hardware_validation.json。
 
 服务器服务重启：

@@ -88,7 +88,7 @@ def summarize(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trace', nargs='?', type=Path)
-    parser.add_argument('--output', type=Path, default=ROOT/'vla/reports/action_timing_latest.json')
+    parser.add_argument('--output', type=Path, default=ROOT/'policies/openpi/reports/action_timing_latest.json')
     args = parser.parse_args()
     path = args.trace or Path((ROOT/'.work/live-inference/latest_log.txt').read_text(encoding='utf-8')).with_suffix('.actions.jsonl')
     report = summarize(path)

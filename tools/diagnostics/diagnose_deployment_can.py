@@ -29,7 +29,7 @@ def main():
                 item['count']+=1
                 item['last_data']=payload.hex(' ')
         report[side]=dict(port=pair.port,kind_counts=kinds,ids=ids,robot_commands_sent=0)
-    output=ROOT/'vla/reports/deployment_can_diagnosis.json'
+    output=ROOT/'policies/openpi/reports/deployment_can_diagnosis.json'
     output.write_text(json.dumps(report,indent=2),encoding='utf-8')
     print(json.dumps(report,indent=2))
 

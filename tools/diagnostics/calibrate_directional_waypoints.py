@@ -12,7 +12,7 @@ from piperx_toolkit.deploy._vendor.pace.calibration import calibrate
 
 
 def main():
-    source=ROOT/'vla/data/piper_20261202'
+    source=ROOT/'policies/openpi/data/piper_20261202'
     manifest=json.loads((source/'manifest.json').read_text(encoding='utf-8'))
     config=PaceConfig(fps=manifest['fps'], min_distance=6, smoothing_window=7, polynomial_order=3)
     def episodes():
@@ -24,7 +24,7 @@ def main():
                   dataset='piper_20261202',episode_count=len(manifest['episodes']),
                   source='https://github.com/niejunnan25/PACE',
                   commit='5d0f4a92415f8899963cba7f0f929f1b9c5f75db')
-    output=ROOT/'vla/assets/pi05_piper_lora_30k/waypoint_execution.json'
+    output=ROOT/'policies/openpi/assets/pi05_piper_lora_30k/waypoint_execution.json'
     output.parent.mkdir(parents=True,exist_ok=True)
     output.write_text(json.dumps(result,indent=2),encoding='utf-8')
     print(json.dumps(result,indent=2))

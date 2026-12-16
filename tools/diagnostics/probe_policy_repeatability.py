@@ -8,7 +8,11 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT/'.work/live-inference-deps'), str(ROOT/'vla/scripts')]
+sys.path[:0] = [
+    str(ROOT / '.work/live-inference-deps'),
+    str(ROOT / 'policies/openpi/scripts'),
+    str(ROOT / 'policies/openpi/packages/openpi-client/src'),
+]
 
 import numpy as np
 from piper_inference import resize_observation
@@ -22,7 +26,7 @@ def main():
     parser.add_argument('--port', type=int, default=8001)
     parser.add_argument('--samples', type=int, default=5)
     parser.add_argument('--observation', type=Path, default=ROOT/'.work/live-inference/latest_observation.npz')
-    parser.add_argument('--output', type=Path, default=ROOT/'vla/reports/policy_repeatability.json')
+    parser.add_argument('--output', type=Path, default=ROOT/'policies/openpi/reports/policy_repeatability.json')
     args = parser.parse_args()
     if args.samples < 2:
         parser.error('At least two samples are required')

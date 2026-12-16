@@ -377,7 +377,7 @@ class WindowsPolicyControlTests(unittest.TestCase):
 
     def test_deployment_joint_bytes_match_the_verified_debugger_backend(self):
         from unittest.mock import Mock
-        from ui.piper_debug_core import Session,Profile
+        from piperx_toolkit.runtime.windows_candle import Session, Profile
         for offset in [0,16]:
             profile=Profile('follower',offset,offset,0)
             session=Session(0,{profile.joint_ids[0]:profile})

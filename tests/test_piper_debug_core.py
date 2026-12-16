@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from gs_usb.constants import GS_CAN_MODE_HW_TIMESTAMP, GS_CAN_MODE_LISTEN_ONLY
-from ui.piper_debug_core import CandleBus, LOW_SPEED_IDS, Profile, Session, SessionLog
+from piperx_toolkit.runtime.windows_candle import CandleBus, LOW_SPEED_IDS, Profile, Session, SessionLog
 
 
 class RecordingBus:

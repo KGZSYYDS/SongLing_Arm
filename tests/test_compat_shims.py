@@ -30,39 +30,28 @@ def _load(name: str, path: Path):
 
 
 class TestCompatShimsAndPolicies(unittest.TestCase):
-    def test_legacy_data_collecting_pythonpath_resolves_canonical_toolkit(self) -> None:
-        code = (
-            "import piperx_toolkit, piperx_toolkit.deploy.preflight as pf; "
-            "print(pf.__file__)"
+    def test_no_duplicate_legacy_directories_remain(self) -> None:
+        removed = (
+            "piper_sdk",
+            "act",
+            "act_training",
+            "data-collecting",
+            "ui",
+            "vla",
+            "windows-can-test",
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            env={"PYTHONPATH": str(REPO_ROOT / "data-collecting")},
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        self.assertIn(str(REPO_ROOT / "piperx_toolkit" / "deploy" / "preflight.py"), proc.stdout)
+        for name in removed:
+            self.assertFalse((REPO_ROOT / name).exists(), f"Redundant legacy dir still exists: {name}")
 
-    def test_legacy_vla_openpi_client_shim_resolves(self) -> None:
-        code = "from openpi_client import msgpack_numpy; print(msgpack_numpy.__file__)"
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            env={"PYTHONPATH": str(REPO_ROOT / "vla" / "packages" / "openpi-client" / "src")},
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+    def test_canonical_toolkit_and_openpi_client_resolve(self) -> None:
+        import piperx_toolkit.deploy.preflight as pf
+        from openpi_client import msgpack_numpy
+
+        self.assertIn(str(REPO_ROOT / "piperx_toolkit" / "deploy" / "preflight.py"), pf.__file__)
         self.assertIn(
             str(REPO_ROOT / "policies" / "openpi" / "packages" / "openpi-client" / "src"),
-            proc.stdout,
+            msgpack_numpy.__file__,
         )
-
-    def test_ui_device_mapping_is_true_module_alias(self) -> None:
-        import piperx_toolkit.runtime.device_mapping as canonical
-        import ui.device_mapping as legacy
-
-        self.assertIs(legacy, canonical)
 
     def test_unified_piper_sdk_resolves_to_single_parent_submodule(self) -> None:
         from piperx_toolkit.runtime.paths import piper_sdk_root
@@ -75,18 +64,18 @@ class TestCompatShimsAndPolicies(unittest.TestCase):
 
         self.assertTrue(hasattr(piper_sdk, "C_PiperInterface_V3"))
 
-    def test_legacy_script_shims_expose_canonical_symbols(self) -> None:
-        deploy_mod = _load("shim_deploy_bi", REPO_ROOT / "data-collecting/scripts/deploy_openpi_bimanual.py")
+    def test_canonical_entrypoints_expose_expected_symbols(self) -> None:
+        deploy_mod = _load("canon_deploy_bi", REPO_ROOT / "deploy/linux/deploy_openpi_bimanual.py")
         self.assertTrue(callable(deploy_mod.build_parser))
         self.assertTrue(callable(deploy_mod.preflight_and_enable))
 
-        step_mod = _load("shim_deploy_step", REPO_ROOT / "data-collecting/scripts/deploy_openpi_bimanual_step.py")
+        step_mod = _load("canon_deploy_step", REPO_ROOT / "deploy/linux/deploy_openpi_bimanual_step.py")
         self.assertTrue(callable(step_mod.build_parser))
 
-        apx_mod = _load("shim_apxinf_srv", REPO_ROOT / "vla/scripts/serve_policy_apxinf.py")
+        apx_mod = _load("canon_apxinf_srv", REPO_ROOT / "policies/openpi/scripts/serve_policy_apxinf.py")
         self.assertTrue(callable(apx_mod.validate_model_dir))
 
-        act_live = _load("shim_act_live", REPO_ROOT / "act/live_inference_windows.py")
+        act_live = _load("canon_act_live", REPO_ROOT / "deploy/windows/live_inference_act.py")
         self.assertTrue(hasattr(act_live, "ACTLiveInference"))
 
     def test_legacy_config_path_redirects_only_explicit_legacy_prefix(self) -> None:

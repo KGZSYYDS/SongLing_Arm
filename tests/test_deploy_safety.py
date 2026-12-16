@@ -18,7 +18,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 for p in (
-    REPO_ROOT / "vla" / "src",
+    REPO_ROOT / "policies" / "openpi" / "src",
     REPO_ROOT / "policies" / "openpi" / "packages" / "openpi-client" / "src",
     REPO_ROOT,
     REPO_ROOT,

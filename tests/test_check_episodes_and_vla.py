@@ -16,8 +16,8 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECK_SCRIPT = REPO_ROOT / "tools" / "collect" / "check_episodes.py"
-PREPARE_SCRIPT = REPO_ROOT / "vla" / "scripts" / "prepare_data.py"
-VLA_SRC = REPO_ROOT / "vla" / "src"
+PREPARE_SCRIPT = REPO_ROOT / "policies" / "openpi" / "scripts" / "prepare_data.py"
+VLA_SRC = REPO_ROOT / "policies" / "openpi" / "src"
 
 
 def _load_module(name: str, path: Path):

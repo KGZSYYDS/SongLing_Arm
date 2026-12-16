@@ -34,7 +34,7 @@ SongLing_Arm/
 └── docs/                        # 专题文档（hardware / collection / dataset）与历史归档（archive/）
 ```
 
-> **向后兼容说明**：历史路径（`data-collecting/scripts/deploy_openpi_bimanual.py`、`vla/scripts/serve_policy_apxinf.py`、`act/live_inference_windows.py`、`ui/`、`data_collect.py`、`deploy_act.py`、`deploy_policy.py`、`piper_debug.py`）均保留薄转发垫片，避免破坏既有命令与 Partner A Windows 环境；新开发一律使用上方规范路径。
+> **目录收敛说明**：历史重复目录（`act/`、`act_training/`、`data-collecting/`、`ui/`、`vla/`、`windows-can-test/` 与冗余 `piper_sdk/` 副本）已全部清理，仅保留顶层快捷启动脚本（`data_collect.py`、`deploy_act.py`、`deploy_policy.py`、`piper_debug.py`）和上方唯一规范目录；所有代码统一复用主仓唯一子模块 `../piper_sdk`。
 
 ---
 

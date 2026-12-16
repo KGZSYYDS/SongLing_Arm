@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from piperx_toolkit.can_input import can_frames, socketcan_ports
 from piperx_toolkit.desktop import CameraPreview, CaptureApp
-from ui.device_mapping import CURRENT_PROFILE, NEW_PROFILE, load_device_settings, save_device_settings
+from piperx_toolkit.runtime.device_mapping import CURRENT_PROFILE, NEW_PROFILE, load_device_settings, save_device_settings
 
 
 class LinuxCaptureTests(unittest.TestCase):
