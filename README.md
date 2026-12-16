@@ -1,46 +1,68 @@
-## 启动 Linux 数据采集
+# SongLing_Arm — 松灵 PiPER 双臂研发与部署工具库
 
-首次使用时，在项目根目录准备 Python 环境。
+本仓库是 `Robonix_Integrated` 的机械臂底层能力与策略研发子模块，覆盖 **双臂硬件驱动（Linux SocketCAN / Windows candle CAN）、桌面数据采集、端到端策略训练/推理（π0.5 OpenPI/APXinf、ACT 与新策略模板）及独立安全部署**。
 
-```bash
-uv venv --python 3.10 .venv
-uv pip install --python .venv/bin/python -r requirements-linux.txt
-.venv/bin/python data_collect.py
+> 若从总控/多机系统侧启动（Robonix Skill 编排、工位 A/B/移动车角色配置），请先看主仓总入口 [../../integration/README.md](../../integration/README.md)。
+
+---
+
+## 一、目录结构（按职责域划分）
+
+```text
+SongLing_Arm/
+├── README.md                    # 【你在这里】子模块唯一总导航
+├── piper_sdk/                   # 松灵官方 Python SDK（0.7.0a1，含 V3）
+├── piperx_toolkit/              # 共享机械臂能力库（硬件 Env、跨平台 CAN、安全预检、平滑/插值、采集）
+│   ├── runtime/                 #   路径解析、desktop.json 设备映射、Windows CandleBus 底层
+│   ├── env/                     #   DualPiperXEnv、PiperArm、RealSense/OpenCV/Mock 相机
+│   ├── deploy/                  #   preflight、BimanualActionSmoother、150 Hz 微步插值、OpenPI 客户端
+│   └── collect/ & teleop/ & convert/
+├── policies/                    # 所有端到端策略（一策略一目录：训练 + 导出 + 推理服务 + 客户端）
+│   ├── openpi/                  #   π0.5（OpenPI JAX 训练 + APXinf/JAX WebSocket 推理服务）
+│   ├── act/                     #   ACT（PyTorch 训练 + WebSocket 推理服务 + 统一客户端）
+│   └── _template/               #   新增策略模板（如 RUA / WAM，复制即接）
+├── deploy/                      # 独立实机部署入口（与 data-collecting 彻底解耦）
+│   ├── configs/                 #   dual_piperx.yaml、相机预设 JSON
+│   ├── linux/                   #   deploy_openpi_bimanual.py、deploy_openpi_bimanual_step.py 等
+│   └── windows/                 #   live_inference_windows.py、live_inference_act.py
+├── tools/                       # 采集、质检、回放、硬件诊断与调试 UI
+│   ├── collect/                 #   check_episodes.py、replay_*.py、teleop_*.py、convert_*.py
+│   ├── diagnostics/             #   probe_can_arms.py、probe_cameras.py、set_motion/teaching_mode.py、windows/
+│   ├── ui/                      #   PiPER V3 Windows 图形调试台
+│   └── archive/                 #   历史/上游无关脚本归档
+├── tests/                       # 集中自动化回归测试
+├── third_party/                 # APXinf-robo 推理引擎、Thor gs_usb 驱动源码
+└── docs/                        # 专题文档（hardware / collection / dataset）与历史归档（archive/）
 ```
 
-在「配置」中选择 `new`，按序列号分配前视、左腕和右腕相机，再选择左右从臂，确认无误后可直接点击「保存配置」写入 `.work/data-collecting/desktop.json`。USB-CAN 接口的上线和反馈检查见 [Linux 实机验证与故障定位](READ.md#5-linux-实机验证与故障定位)。
+> **向后兼容说明**：历史路径（`data-collecting/scripts/deploy_openpi_bimanual.py`、`vla/scripts/serve_policy_apxinf.py`、`act/live_inference_windows.py`、`ui/`、`data_collect.py`、`deploy_act.py`、`deploy_policy.py`、`piper_debug.py`）均保留薄转发垫片，避免破坏既有命令与 Partner A Windows 环境；新开发一律使用上方规范路径。
 
-录制完一批数据后，可在采集机环境中一键批量质检 `data/` 下所有 SQLite（校验口径与 `vla/scripts/prepare_data.py` 相同）：
+---
+
+## 二、我要做什么？按任务直达
+
+| 你想做的事 | 唯一参考文档 | 常用入口命令 |
+| --- | --- | --- |
+| 接线、主从同构、拉起 Linux CAN 或调试 Windows CAN | [docs/hardware.md](docs/hardware.md) | `tools/diagnostics/probe_can_arms.py` / `python piper_debug.py` |
+| 桌面录制双臂数据、质检 SQLite、回放检查 | [docs/collection.md](docs/collection.md) | `.venv/bin/python data_collect.py` / `tools/collect/check_episodes.py` |
+| 核对 14 维状态顺序、物理单位与 SQLite 数据格式 | [docs/dataset.md](docs/dataset.md) | 示例见 [examples/dataset-format/README.md](examples/dataset-format/README.md) |
+| 训练 π0.5（全参/LoRA）、导出 APXinf 权重、启动推理服务 | [policies/openpi/README.md](policies/openpi/README.md) | `policies/openpi/scripts/serve_policy_apxinf.py` |
+| 训练 ACT、启动 ACT 服务或在 Windows 部署 | [policies/act/README.md](policies/act/README.md) | `policies/act/serving/serve_act.py` / `python deploy_act.py` |
+| **接入新端到端策略（如 RUA / WAM）** | [policies/README.md](policies/README.md) · [policies/_template/README.md](policies/_template/README.md) | `cp -r policies/_template policies/<name>` |
+| 在 Jetson AGX Thor 上双臂实机部署与丝滑调参 | [../../plugins/vla/README.md](../../plugins/vla/README.md) | `deploy/linux/deploy_openpi_bimanual.py` |
+
+---
+
+## 三、快速运行离线回归测试
 
 ```bash
-.venv/bin/python data-collecting/scripts/check_episodes.py
+# 在 modules/SongLing_Arm 根目录执行（Python 3.10 .venv）
+PYTHONPATH=.:piper_sdk:policies/openpi/packages/openpi-client/src \
+  .venv/bin/python -B -m unittest \
+  tests.test_act_client tests.test_audit_fixes tests.test_camera_process \
+  tests.test_can_input tests.test_check_episodes_and_vla tests.test_compat_shims \
+  tests.test_deploy_openpi tests.test_deploy_safety tests.test_deployment_artifacts \
+  tests.test_sync_monitor -v
 ```
 
-录制数据保存在项目根目录的 `data/` 中，每段录制对应一个 `episode-*.sqlite3` 文件，包含相机图像、机械臂状态和时间戳；录制中的临时文件以 `.partial` 结尾。
-
-设备区左右臂分行显示连接状态和主臂目标选项。只采从臂状态时选「仅反馈」。
-
-录制操作：
-
-- **录制**：开始新的 episode。
-- **保存**：结束录制并保存数据。
-- **删除**（红底白字）：发现录错时直接丢弃本次 episode；录制中、保存中或刚保存后均可操作，无需进入回放。删除完成后可立即重录，之前保存的其他 episode 不受影响。
-
-## π0.5 训练
-
-训练框架、数据检查、预训练权重和云端入口见 [vla/README.md](vla/README.md)。当前两个 SQLite episode 使用通用指令，仅用于数据格式和训练链路冒烟测试。
-
-## 从 GitHub 获取后需要补充的内容
-
-仓库提供采集、SDK 和训练源码，复用各目录原有许可证。真实数据、预训练权重、训练输出、环境、缓存和二进制工具已通过根目录 `.gitignore` 排除。本地报告记录的是此前验证结果，克隆仓库后仍需使用自己的硬件、数据和环境重新验证。
-
-| 内容 | 准备方式 |
-| --- | --- |
-| 真实采集数据 `data/` | 用 `.venv/bin/python data_collect.py` 录制。旧的诊断录制可以放入 `data/diagnostics/` 供界面回放。 |
-| 派生训练数据 `vla/data/` | 在 `vla/configs/tasks.json` 填写自己录制的 episode 与任务描述，再运行 `vla/scripts/prepare_data.py`；它会生成训练数组和引用原始 SQLite 的清单。 |
-| π0.5 权重和 tokenizer `vla/pretrained/` | 按 [训练说明](vla/README.md) 配置环境后运行 `python vla/scripts/fetch_pretrained.py` 下载。 |
-| Python 环境和硬件驱动 | 桌面采集依赖见 `requirements-linux.txt`，系统端准备 Tk、SocketCAN 和 RealSense 设备访问。训练依赖见 `vla/pyproject.toml`。 |
-| 本机设备映射和参数 | 在程序中选择并核对自己的相机、USB-CAN、机械臂 ID 和零位；`.work/` 中的本机配置不会上传。 |
-| 可选参考工程和厂家工具 | `APXinf-robo/`、`robonix/`、`librealsense/` 源码副本及 `ArmRobotUA.exe` 未上传。当前采集可使用环境中安装的 `pyrealsense2`；厂家调试工具请自行获取。 |
-
-数据格式见 [examples/dataset-format](examples/dataset-format/README.md)。示例仅含合成 JSON 和 SQL 表结构，总大小小于 1 MB，不含真实录制画面，也不能用于训练。
+> 历史交接笔记与早期文档已统一移至 [docs/archive/](docs/archive/)，不再作为当前操作依据。

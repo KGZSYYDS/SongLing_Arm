@@ -15,7 +15,7 @@ def main():
         return subprocess.run([str(SONGLING_PYTHON), "-B", str(script), *sys.argv[1:]]).returncode
     try:
         with deployment_lock(script.parent / ".work/policy-control.lock"):
-            spec = importlib.util.spec_from_file_location("songling_act_live", script.parent / "act/live_inference_windows.py")
+            spec = importlib.util.spec_from_file_location("songling_act_live", script.parent / "deploy/windows/live_inference_act.py")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             return module.main(deployment_args(sys.argv[1:]))

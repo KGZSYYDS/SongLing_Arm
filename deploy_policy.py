@@ -48,7 +48,7 @@ def main():
     workspace = launcher.parent
     try:
         with deployment_lock(workspace/'.work/policy-control.lock'):
-            sys.path.insert(0, str(workspace/'data-collecting/scripts'))
+            sys.path.insert(0, str(workspace/'deploy/windows'))
             from live_inference_windows import main as run_deployment
             sys.argv = [str(launcher), *deployment_args(sys.argv[1:])]
             return run_deployment()

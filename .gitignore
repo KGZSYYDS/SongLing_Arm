@@ -2,6 +2,7 @@
 /data/
 /data.*
 /vla/data/
+/policies/*/data/
 datasets/
 lerobot_datasets/
 *.sqlite3
@@ -13,6 +14,7 @@ lerobot_datasets/
 
 # Model weights and training output
 /vla/pretrained/
+/policies/*/pretrained/
 checkpoints/
 outputs/
 wandb/

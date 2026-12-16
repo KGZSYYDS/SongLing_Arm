@@ -1,32 +1,11 @@
-#!/usr/bin/env python3
-from __future__ import annotations
-
-import numpy as np
-import sys
+"""Compatibility shim forwarding `data-collecting/scripts/test_env.py` -> `tools/diagnostics/test_env.py`."""
 from pathlib import Path
+import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from piperx_toolkit import DualPiperXEnv
-from piperx_toolkit.env.dual_piper_env import DualPiperXEnvConfig
-
-
-def main() -> None:
-    env = DualPiperXEnv(DualPiperXEnvConfig(backend="mock"), auto_connect=True)
-    try:
-        obs = env.reset()
-        print("obs keys:", sorted(obs.keys()))
-        joint = np.array([0.0, 0.1, -0.1, 0.0, 0.2, 0.0, 0.5], dtype=np.float32)
-        obs = env.step({"left": joint, "right": -joint}, action_mode="absolute_joint")
-        print("left_joint_pos:", obs["left_joint_pos"])
-        eef = np.array([0.06, 0.0, 0.22, 0.0, 1.4, 0.0, 0.2], dtype=np.float32)
-        env.step({"left": eef, "right": eef}, action_mode="absolute_eef", return_observation=False)
-        env.step({"left": eef + np.array([0, 0, 0.01, 0, 0, 0, 0], dtype=np.float32), "right": None}, action_mode="smooth_eef", return_observation=False)
-        env.step({"left": np.array([0, 0, -0.01, 0, 0, 0, 0.1], dtype=np.float32), "right": None}, action_mode="delta_eef")
-        print("mock env OK")
-    finally:
-        env.close()
-
-
-if __name__ == "__main__":
-    main()
+_REPO = Path(__file__).resolve().parents[2]
+_TARGET = _REPO / "tools/diagnostics/test_env.py"
+for _p in (str(_TARGET.parent), str(_REPO), str(_REPO / 'piper_sdk')):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+__file__ = str(_TARGET)
+exec(compile(_TARGET.read_text(encoding="utf-8"), str(_TARGET), "exec"), globals())

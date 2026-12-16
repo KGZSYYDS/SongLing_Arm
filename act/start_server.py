@@ -1,62 +1,11 @@
-"""Start/restart this project's ACT service and copy verified inference weights."""
-import hashlib
-import json
-import os
+"""Compatibility shim forwarding `act/start_server.py` -> `policies/act/serving/start_server.py`."""
 from pathlib import Path
-import shutil
-import signal
-import subprocess
-import time
+import sys
 
-HERE = Path(__file__).resolve().parent
-PROJECT = HERE.parent
-TRAINING = PROJECT.parent / "songling_training_act_30000steps"
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda:f.read(4*1024*1024), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
-def main():
-    source = TRAINING / "models/act_piper_30k/best.pt"
-    target = PROJECT / "models/act_piper_30k/best.pt"
-    report_dir = HERE / "reports"
-    report_dir.mkdir(exist_ok=True)
-    source_hash = digest(source)
-    if not target.exists() or digest(target) != source_hash:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".tmp")
-        shutil.copy2(source, tmp)
-        if digest(tmp) != source_hash:
-            raise RuntimeError("ACT checkpoint copy verification failed")
-        os.replace(tmp, target)
-    pidfile = report_dir / "server.pid"
-    if pidfile.exists():
-        pid = int(pidfile.read_text().strip())
-        proc = Path(f"/proc/{pid}")
-        if proc.exists():
-            if b"serve_act.py" not in (proc/"cmdline").read_bytes() or (proc/"cwd").resolve() != HERE:
-                raise RuntimeError(f"PID {pid} does not belong to this ACT service")
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(50):
-                if not proc.exists():
-                    break
-                time.sleep(.1)
-    with open(report_dir/"server.log", "ab", buffering=0) as log:
-        process = subprocess.Popen([str(TRAINING/".venv/bin/python"), "-u", str(HERE/"serve_act.py"),
-                                    "--training-root", str(TRAINING), "--checkpoint", str(target)],
-                                   cwd=HERE, stdin=subprocess.DEVNULL, stdout=log,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
-    pidfile.write_text(str(process.pid)+"\n")
-    manifest = {"source":str(source), "checkpoint":str(target), "sha256":source_hash,
-                "pid":process.pid, "endpoint":"ws://172.28.150.213:8002"}
-    (report_dir/"deployment.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(json.dumps(manifest))
-
-
-if __name__ == "__main__":
-    main()
+_REPO = Path(__file__).resolve().parents[1]
+_TARGET = _REPO / "policies/act/serving/start_server.py"
+for _p in (str(_TARGET.parent), str(_REPO), str(_REPO / 'piper_sdk')):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+__file__ = str(_TARGET)
+exec(compile(_TARGET.read_text(encoding="utf-8"), str(_TARGET), "exec"), globals())

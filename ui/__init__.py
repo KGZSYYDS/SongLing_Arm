@@ -1,1 +1,1 @@
-"""本机 PiPER 数据采集界面的配置。"""
+"""Compatibility shim package for legacy `ui.*` imports."""
