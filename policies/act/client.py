@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import socket
+import struct
+import sys
 from typing import Any
 
 import numpy as np
@@ -108,6 +111,18 @@ class _TimedMsgpackWsClient:
             open_timeout=self._timeout_s,
             close_timeout=min(2.0, self._timeout_s),
         )
+        sock = getattr(self._ws, "socket", None)
+        if sock is not None and hasattr(sock, "setsockopt"):
+            try:
+                if sys.platform == "win32":
+                    ms = max(50, int(round(self._timeout_s * 1000.0)))
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("I", ms))
+                else:
+                    sec = int(self._timeout_s)
+                    usec = int(round((self._timeout_s - sec) * 1_000_000))
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", sec, usec))
+            except OSError:
+                pass
         raw_meta = self._ws.recv(timeout=self._timeout_s)
         if isinstance(raw_meta, str):
             raise RuntimeError(f"ACT server rejected handshake: {raw_meta}")

@@ -139,6 +139,9 @@ class LiveInference:
                     self.validate_server_metadata(metadata)
                     LOG.info('model_connected checkpoint=%s', metadata.get('checkpoint'))
                     while not self.stop.is_set():
+                        if getattr(self.args, 'max_steps', 0) > 0 and self.count >= self.args.max_steps:
+                            self.stop.set()
+                            break
                         if self.control and not self.control.inference_allowed():
                             with self.lock:
                                 self.error = ('双从臂回零中，完成后开始推理' if self.control.mode == 'homing'
@@ -197,6 +200,9 @@ class LiveInference:
                             self.latest = (report, actions, rgb)
                             self.error = ''
                         print(f'LIVE {self.count}: max_skew={skew:.1f}ms infer={elapsed:.1f}ms actions=(50,14)', flush=True)
+                        if getattr(self.args, 'max_steps', 0) > 0 and self.count >= self.args.max_steps:
+                            self.stop.set()
+                            break
                         if self.args.inference_hz > 0:
                             self.stop.wait(max(0., 1/self.args.inference_hz-(time.perf_counter()-start)))
             except Exception as exc:
@@ -413,10 +419,11 @@ def main(argv=None, *, defaults=None, runtime_class=LiveInference):
     try:
         if args.headless:
             deadline = time.monotonic() + args.duration
-            while time.monotonic() < deadline:
+            while time.monotonic() < deadline and not runtime.stop.is_set():
                 if args.max_steps > 0 and runtime.count >= args.max_steps:
+                    runtime.stop.set()
                     break
-                time.sleep(0.05)
+                runtime.stop.wait(0.05)
             print('SOURCES', json.dumps(runtime.session.monitor.snapshot()['sources'], ensure_ascii=True), flush=True)
             if runtime.count == 0:
                 raise RuntimeError('No synchronized real hardware inference completed: '+runtime.error)

@@ -10,11 +10,24 @@ import time
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parents[2]
-TRAINING = (
-    HERE.parent / "training"
-    if (HERE.parent / "training" / ".venv").exists()
-    else PROJECT.parent / "songling_training_act_30000steps"
-)
+
+
+def _resolve_training_dir() -> Path:
+    candidates = (
+        HERE.parent / "training",
+        PROJECT / "act_training",
+        PROJECT.parent / "songling_training_act_30000steps",
+    )
+    for cand in candidates:
+        if (cand / "upstream_act").is_dir():
+            return cand
+    for cand in candidates:
+        if (cand / ".venv").exists():
+            return cand
+    return PROJECT.parent / "songling_training_act_30000steps"
+
+
+TRAINING = _resolve_training_dir()
 
 
 def digest(path):
@@ -38,12 +51,15 @@ def main():
         if digest(tmp) != source_hash:
             raise RuntimeError("ACT checkpoint copy verification failed")
         os.replace(tmp, target)
-    for pidfile in (report_dir / "server.pid", PROJECT / "act" / "reports" / "server.pid"):
+    legacy_pidfile = PROJECT / "act" / "reports" / "server.pid"
+    for pidfile in (report_dir / "server.pid", legacy_pidfile):
         if not pidfile.exists():
             continue
         try:
             pid = int(pidfile.read_text().strip())
         except ValueError:
+            if pidfile == legacy_pidfile:
+                pidfile.unlink(missing_ok=True)
             continue
         proc = Path(f"/proc/{pid}")
         if proc.exists():
@@ -57,6 +73,10 @@ def main():
                 if not proc.exists():
                     break
                 time.sleep(0.1)
+            if proc.exists():
+                raise RuntimeError(f"Old ACT service PID {pid} did not exit after SIGTERM; refusing to start duplicate server")
+        if pidfile == legacy_pidfile:
+            pidfile.unlink(missing_ok=True)
     with open(report_dir / "server.log", "ab", buffering=0) as log:
         process = subprocess.Popen(
             [
