@@ -5,7 +5,7 @@ import time
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
-sys.path[:0]=[str(ROOT),str(ROOT/'piper_sdk'),str(ROOT),str(ROOT/'.work/live-inference-deps')]
+sys.path[:0]=[str(ROOT),str(ROOT.parent/'piper_sdk'),str(ROOT/'piper_sdk'),str(ROOT/'.work/live-inference-deps')]
 import numpy as np
 from piperx_toolkit.deploy.windows_policy_control import (OutputGate, WindowsPolicyControl, policy_target,
                                                         target_frames, validate_controller_status)

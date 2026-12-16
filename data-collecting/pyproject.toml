@@ -34,5 +34,5 @@ dev = [
 include = ["piperx_toolkit*"]
 
 [tool.uv.sources]
-piper-sdk = { path = "../piper_sdk", editable = true }
+piper-sdk = { path = "../../piper_sdk", editable = true }
 

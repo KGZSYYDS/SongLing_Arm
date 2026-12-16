@@ -18,6 +18,7 @@ from .paths import (
     ensure_repo_paths,
     find_repo_root,
     openpi_client_src,
+    piper_sdk_root,
     resolve_legacy_config_path,
 )
 
@@ -36,6 +37,7 @@ __all__ = [
     "hex_id",
     "load_device_settings",
     "openpi_client_src",
+    "piper_sdk_root",
     "resolve_legacy_config_path",
     "save_device_settings",
 ]

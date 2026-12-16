@@ -6,7 +6,7 @@ import sys
 import time
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT),str(ROOT/'piper_sdk')]
+sys.path[:0]=[str(ROOT),str(ROOT.parent/'piper_sdk'),str(ROOT/'piper_sdk')]
 from piperx_toolkit.runtime.device_mapping import arm_pairs, load_device_settings
 from piperx_toolkit.runtime.windows_candle import CandleBus
 from piperx_toolkit.windows_can import adapter_on_port

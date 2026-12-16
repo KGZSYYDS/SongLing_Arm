@@ -7,7 +7,8 @@ import sys
 def main():
     sys.dont_write_bytecode = True
     workspace = Path(__file__).resolve().parent
-    sys.path[:0] = [str(workspace / "piper_sdk"), str(workspace)]
+    sdk_dir = workspace.parent / "piper_sdk" if (workspace.parent / "piper_sdk" / "piper_sdk").is_dir() else (workspace / "piper_sdk")
+    sys.path[:0] = [str(sdk_dir), str(workspace)]
     try:
         from piperx_toolkit.desktop import main as run_collector
     except ImportError as error:

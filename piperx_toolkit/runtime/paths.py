@@ -52,10 +52,23 @@ def resolve_legacy_config_path(path: str | Path) -> Path:
     return p
 
 
-def ensure_repo_paths(repo_root: Path | None = None) -> Path:
-    """Ensure SongLing_Arm root, piper_sdk, and openpi-client are importable."""
+def piper_sdk_root(repo_root: Path | None = None) -> Path | None:
+    """Resolve the unified AgileX `piper_sdk` checkout (preferring sibling `modules/piper_sdk`)."""
     root = repo_root or find_repo_root()
-    for candidate in (openpi_client_src(root), root / "piper_sdk", root):
+    for candidate in (root.parent / "piper_sdk", root / "piper_sdk"):
+        if (candidate / "piper_sdk").is_dir():
+            return candidate
+    return None
+
+
+def ensure_repo_paths(repo_root: Path | None = None) -> Path:
+    """Ensure SongLing_Arm root, shared piper_sdk, and openpi-client are importable."""
+    root = repo_root or find_repo_root()
+    candidates = [openpi_client_src(root), root]
+    sdk_dir = piper_sdk_root(root)
+    if sdk_dir is not None:
+        candidates.insert(1, sdk_dir)
+    for candidate in candidates:
         if candidate.is_dir() and str(candidate) not in sys.path:
             sys.path.insert(0, str(candidate))
     return root

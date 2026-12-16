@@ -6,7 +6,7 @@
 
 ## 一、核心硬件与协议事实
 
-- **SDK 与固件**：仓库内置松灵 `piper_sdk` `0.7.0a1`，实机固件 `S-V1.9-1` 使用 `C_PiperInterface_V3`（固件 `>= 1.8-8` 推荐 V3）。
+- **SDK 与固件**：全仓统一复用主仓子模块 `modules/piper_sdk`（松灵官方 `0.7.0a1`，含 V2/V3，代码自动查找 `../piper_sdk`；如脱离主仓单独使用可执行 `pip install git+https://github.com/agilexrobotics/piper_sdk.git@0.7.0a1`）。实机固件 `S-V1.9-1` 使用 `C_PiperInterface_V3`（固件 `>= 1.8-8` 推荐 V3）。
 - **CAN 波特率**：固定 **1 Mbps（1,000,000 bps）**。
 - **默认 CAN ID 分组**：
   - 关节反馈：`0x2A5`（J1/J2）、`0x2A6`（J3/J4）、`0x2A7`（J5/J6）；夹爪反馈：`0x2A8`；状态：`0x2A1`。

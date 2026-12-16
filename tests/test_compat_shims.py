@@ -13,6 +13,7 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 for _p in (
     REPO_ROOT / "policies" / "openpi" / "packages" / "openpi-client" / "src",
+    REPO_ROOT.parent / "piper_sdk",
     REPO_ROOT / "piper_sdk",
     REPO_ROOT,
 ):
@@ -62,6 +63,17 @@ class TestCompatShimsAndPolicies(unittest.TestCase):
         import ui.device_mapping as legacy
 
         self.assertIs(legacy, canonical)
+
+    def test_unified_piper_sdk_resolves_to_single_parent_submodule(self) -> None:
+        from piperx_toolkit.runtime.paths import piper_sdk_root
+
+        self.assertFalse((REPO_ROOT / "piper_sdk").exists())
+        sdk_dir = piper_sdk_root(REPO_ROOT)
+        self.assertIsNotNone(sdk_dir)
+        self.assertEqual(sdk_dir.resolve(), (REPO_ROOT.parent / "piper_sdk").resolve())
+        import piper_sdk
+
+        self.assertTrue(hasattr(piper_sdk, "C_PiperInterface_V3"))
 
     def test_legacy_script_shims_expose_canonical_symbols(self) -> None:
         deploy_mod = _load("shim_deploy_bi", REPO_ROOT / "data-collecting/scripts/deploy_openpi_bimanual.py")

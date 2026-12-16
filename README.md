@@ -11,8 +11,7 @@
 ```text
 SongLing_Arm/
 ├── README.md                    # 【你在这里】子模块唯一总导航
-├── piper_sdk/                   # 松灵官方 Python SDK（0.7.0a1，含 V3）
-├── piperx_toolkit/              # 共享机械臂能力库（硬件 Env、跨平台 CAN、安全预检、平滑/插值、采集）
+├── piperx_toolkit/              # 共享机械臂能力库（硬件 Env、跨平台 CAN、安全预检、平滑/插值、采集；自动复用主仓 ../piper_sdk）
 │   ├── runtime/                 #   路径解析、desktop.json 设备映射、Windows CandleBus 底层
 │   ├── env/                     #   DualPiperXEnv、PiperArm、RealSense/OpenCV/Mock 相机
 │   ├── deploy/                  #   preflight、BimanualActionSmoother、150 Hz 微步插值、OpenPI 客户端
@@ -56,8 +55,8 @@ SongLing_Arm/
 ## 三、快速运行离线回归测试
 
 ```bash
-# 在 modules/SongLing_Arm 根目录执行（Python 3.10 .venv）
-PYTHONPATH=.:piper_sdk:policies/openpi/packages/openpi-client/src \
+# 在 modules/SongLing_Arm 根目录执行（Python 3.10 .venv；自动复用主仓唯一 submodule ../piper_sdk）
+PYTHONPATH=.:../piper_sdk:policies/openpi/packages/openpi-client/src \
   .venv/bin/python -B -m unittest \
   tests.test_act_client tests.test_audit_fixes tests.test_camera_process \
   tests.test_can_input tests.test_check_episodes_and_vla tests.test_compat_shims \

@@ -17,6 +17,7 @@ TOOLKIT_ROOT = REPO_ROOT
 for _path in (
     REPO_ROOT / "policies" / "openpi" / "packages" / "openpi-client" / "src",
     REPO_ROOT / "vla" / "packages" / "openpi-client" / "src",
+    REPO_ROOT.parent / "piper_sdk",
     REPO_ROOT / "piper_sdk",
     REPO_ROOT,
 ):

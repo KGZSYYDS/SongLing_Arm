@@ -4,7 +4,7 @@ import sys
 
 _REPO = Path(__file__).resolve().parents[2]
 _TARGET = _REPO / "deploy/linux/deploy_openpi_bimanual_step.py"
-for _p in (str(_TARGET.parent), str(_REPO), str(_REPO / 'piper_sdk')):
+for _p in (str(_TARGET.parent), str(_REPO), str(_REPO.parent / 'piper_sdk'), str(_REPO / 'piper_sdk')):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 __file__ = str(_TARGET)

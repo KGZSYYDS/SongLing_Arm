@@ -15,6 +15,7 @@ for _path in (
     Path(__file__).resolve().parent,
     REPO_ROOT / "policies" / "openpi" / "packages" / "openpi-client" / "src",
     REPO_ROOT / "vla" / "packages" / "openpi-client" / "src",
+    REPO_ROOT.parent / "piper_sdk",
     REPO_ROOT / "piper_sdk",
     REPO_ROOT,
 ):
