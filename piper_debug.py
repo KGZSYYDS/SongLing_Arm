@@ -6,10 +6,10 @@ import sys
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-ENV_FILE = PROJECT_ROOT / ".work" / "songling-env.txt"
+ENV_FILE = PROJECT_ROOT / "local" / "device" / "songling-env.txt"
 # A local Conda prefix can be shared by the debug, capture and deployment launchers.
 env_dir = ENV_FILE.read_text(encoding="utf-8-sig").strip() if ENV_FILE.is_file() else ""
-SONGLING_PYTHON = PROJECT_ROOT / (env_dir or ".work/songling") / "python.exe"
+SONGLING_PYTHON = PROJECT_ROOT / (env_dir or "local/songling") / "python.exe"
 
 
 def main():

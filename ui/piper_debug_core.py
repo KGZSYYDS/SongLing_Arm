@@ -27,8 +27,9 @@ from piper_sdk.piper_msgs.msg_v3 import (
 )
 from piper_sdk.protocol.protocol_v3 import C_PiperParserV3
 
+from ui.device_mapping import ALIASES_PATH, DEVICE_DIR, load_aliases as load_aliases
 
-WORK = Path(__file__).resolve().parents[1] / ".work" / "piper-debug"
+LOG_DIR = Path(__file__).resolve().parents[1] / "logs" / "piper-debug"
 CAN_BITRATE = 1_000_000
 OFFSETS = (0, 0x10, 0x20)
 FEEDBACK_IDS = (0x2A5, 0x2A6, 0x2A7)
@@ -100,7 +101,7 @@ GROUPS = {
 
 
 def load_profiles():
-    path = WORK / "profiles.json"
+    path = DEVICE_DIR / "profiles.json"
     if not path.is_file():
         return {}
     profiles = {}
@@ -112,8 +113,8 @@ def load_profiles():
 
 
 def save_profiles(profiles):
-    WORK.mkdir(parents=True, exist_ok=True)
-    path = WORK / "profiles.json"
+    DEVICE_DIR.mkdir(parents=True, exist_ok=True)
+    path = DEVICE_DIR / "profiles.json"
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
         json.dumps([asdict(p) for p in profiles.values()], ensure_ascii=False, indent=2),
@@ -122,19 +123,9 @@ def save_profiles(profiles):
     temporary.replace(path)
 
 
-def load_aliases():
-    path = WORK / "aliases.json"
-    if not path.is_file():
-        return {}
-    aliases = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(aliases, dict) or any(not isinstance(name, str) for name in aliases.values()):
-        raise ValueError("机械臂别名格式错误")
-    return {int(arm_id, 16): name for arm_id, name in aliases.items()}
-
-
 def save_aliases(aliases):
-    WORK.mkdir(parents=True, exist_ok=True)
-    path = WORK / "aliases.json"
+    DEVICE_DIR.mkdir(parents=True, exist_ok=True)
+    path = ALIASES_PATH
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
         json.dumps({hex_id(arm_id): name for arm_id, name in sorted(aliases.items())},
@@ -311,7 +302,7 @@ class Session:
         self.control_id = None
         self.profiles = dict(profiles)
         self.bus_factory = bus_factory
-        self.log_dir = WORK / "logs" if log_dir is None else log_dir
+        self.log_dir = LOG_DIR if log_dir is None else log_dir
         self.actions = Queue()
         self.messages = Queue()
         self.stop = Event()

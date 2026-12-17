@@ -1,16 +1,22 @@
-"""Read-only CAN capture via Linux SocketCAN."""
+"""Read-only CAN capture via Windows USB-CAN or Linux SocketCAN."""
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 from threading import Event
 from time import monotonic
 
 import can
 
 from .sync_monitor import JOINT_IDS, OFFSETS
+
+if sys.platform == "win32":
+    from . import windows_can
+else:
+    windows_can = None
 
 
 @dataclass(frozen=True)
@@ -25,6 +31,8 @@ class ArmChannel:
 
 
 def socketcan_ports(net_root=Path("/sys/class/net")):
+    if windows_can is not None:
+        return {}
     channels = []
     for path in sorted(net_root.iterdir()):
         try:
@@ -44,6 +52,11 @@ def socketcan_ports(net_root=Path("/sys/class/net")):
 
 @contextmanager
 def can_frames(port, stop, connected, *, interrupt=None):
+    if windows_can is not None:
+        with closing(windows_can.can_frames(port, stop, connected, interrupt=interrupt)) as frames:
+            yield frames
+        return
+
     ports = socketcan_ports()
     channel = ports.get(port, port)
     if channel not in ports.values():
@@ -78,6 +91,10 @@ def can_frames(port, stop, connected, *, interrupt=None):
 
 
 def discover_arms(exclude_ports=()):
+    if windows_can is not None:
+        arms, errors = windows_can.discover_arms(exclude_ports=exclude_ports)
+        return [ArmChannel(arm.port, arm.arm_id) for arm in arms], errors
+
     items = [(port, channel) for port, channel in socketcan_ports().items()
              if port not in exclude_ports and channel not in exclude_ports]
     stop = Event()

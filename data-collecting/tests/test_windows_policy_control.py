@@ -5,7 +5,7 @@ import time
 import unittest
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT),str(ROOT/'piper_sdk'),str(ROOT/'data-collecting'),str(ROOT/'.work/live-inference-deps')]
+sys.path[:0]=[str(ROOT),str(ROOT/'piper_sdk'),str(ROOT/'data-collecting'),str(ROOT/'local/live-inference-deps')]
 import numpy as np
 from piperx_toolkit.deploy.windows_policy_control import (OutputGate, WindowsPolicyControl, policy_target,
                                                         target_frames, validate_controller_status)
@@ -110,6 +110,109 @@ class WindowsPolicyControlTests(unittest.TestCase):
                 self.assertEqual(len(enables),0 if initially_enabled else 6)
                 for axis,payload in enumerate(enables,1):
                     self.assertEqual(payload[:2],bytes([axis,2]))
+
+    def run_right_startup(self, *, feedback=True, recover=False, interrupt_after_home=False):
+        from contextlib import nullcontext
+        from itertools import cycle
+        from struct import pack
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import piperx_toolkit.deploy.windows_policy_control as module
+
+        control = WindowsPolicyControl(auto_home=True)
+        if interrupt_after_home:
+            control.telemetry['left'] = {}
+            control.mark_homed('left', control.home_generation)
+        stop = threading.Event()
+        now = 0.
+        frames = [(a, bytes(8)) for a in (0x2B1, 0x2B5, 0x2B6, 0x2B7, 0x2B8)]
+        frames += [(a, bytes([0]*5 + [64, 0, 0])) for a in range(0x261, 0x267)]
+        stream = cycle(frames)
+        replies, queries, axis4_times = [], [], []
+
+        def send(address, payload):
+            if address != 0x472:
+                return
+            axis = payload[0]
+            queries.append(axis)
+            if axis == 4:
+                axis4_times.append(now)
+                if not recover or len(axis4_times) == 1:
+                    return
+            replies.append((0x473, pack('>Bhh3x', axis, 900, -900)))
+
+        def read():
+            nonlocal now
+            now += .005
+            homed = control.telemetry['right'].get('homed')
+            if now > 9 or (homed and not interrupt_after_home):
+                stop.set()
+            if not feedback:
+                return None, now, now
+            address, payload = replies.pop(0) if replies else next(stream)
+            # One motor stays silent while the gripper drops out intermittently.
+            if homed and interrupt_after_home and (address == 0x261 or (address == 0x2B8 and int(now) % 2)):
+                return None, now, now
+            return ('rx', address, payload, 0, 0, False, False), now, now
+
+        bus = Mock()
+        bus.send.side_effect = send
+        with patch.object(module, 'adapter_on_port', return_value=(0, object())), \
+             patch.object(module, 'CandleBus', return_value=bus), \
+             patch.object(module, 'CANReceiver', return_value=nullcontext(SimpleNamespace(read=read))), \
+             patch.object(module, 'control_time', lambda: now):
+            args = SimpleNamespace(max_joint_span_ms=35)
+            control.can_worker('test', {'right': (16, 16)}, None, args, Mock(), stop)
+        for first, second in zip(axis4_times, axis4_times[1:]):
+            self.assertAlmostEqual(second - first, 1., delta=.01)
+        if not recover:
+            self.assertGreaterEqual(now, 5.)
+            self.assertFalse(control.gate.enabled)
+            self.assertEqual(bus.send.call_count, len(queries))
+        return control.telemetry['right'], queries
+
+    def test_left_usb_disconnect_identifies_arm_and_stops_output(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import piperx_toolkit.deploy.windows_policy_control as module
+
+        control = WindowsPolicyControl(auto_home=True)
+        with patch.object(module, 'adapter_on_port', side_effect=RuntimeError('USB-CAN · 2:1 已断开')), \
+             patch.object(module, 'CandleBus') as bus, self.assertLogs('piper.deployment', level='ERROR'):
+            control.can_worker('2:1', {'left': (0, 0)}, None, SimpleNamespace(max_joint_span_ms=35),
+                               Mock(), threading.Event())
+        bus.assert_not_called()
+        self.assertFalse(control.gate.enabled)
+        for text in ('左臂', '2:1', '0x2A5', '已断开'):
+            self.assertIn(text, control.telemetry['left']['error'])
+
+    def test_right_startup_without_can_feedback_stops_before_transmitting(self):
+        with self.assertLogs('piper.deployment', level='ERROR'):
+            info, queries = self.run_right_startup(feedback=False)
+        self.assertEqual(queries, [])
+        self.assertIn('右臂', info['error'])
+        self.assertIn('CAN', info['error'])
+
+    def test_missing_limit_retries_only_the_missing_axis_then_stops(self):
+        with self.assertLogs('piper.deployment', level='ERROR'):
+            info, queries = self.run_right_startup()
+        self.assertEqual(queries, [1, 2, 3, 4, 5, 6, 4, 4])
+        for text in ('右臂', '限位', '5/6', '4'):
+            self.assertIn(text, info['error'])
+
+    def test_missing_limit_recovered_on_retry_allows_homing(self):
+        info, queries = self.run_right_startup(recover=True)
+        self.assertEqual(queries, [1, 2, 3, 4, 5, 6, 4])
+        self.assertIsNone(info['error'])
+        self.assertTrue(info['homed'])
+
+    def test_feedback_timeout_while_waiting_for_first_prediction(self):
+        with self.assertLogs('piper.deployment', level='ERROR'):
+            info, _ = self.run_right_startup(recover=True, interrupt_after_home=True)
+        self.assertTrue(info['homed'])
+        self.assertIn('反馈', info['error'])
+        self.assertIn('超时', info['error'])
+        self.assertEqual(info['sent_targets'], 0)
 
     def test_usb_receiver_keeps_draining_while_output_gate_is_held(self):
         from piperx_toolkit.deploy.windows_policy_control import CANReceiver
@@ -282,6 +385,23 @@ class WindowsPolicyControlTests(unittest.TestCase):
         self.assertEqual(control.policy_sample('right',now+.1)[0],token)
         self.assertTrue(control.write_prediction(lambda *_:None,[(1,b'')],token,side='right'))
         self.assertGreater(control.policy_sample('left',now+.1)[0],token)
+
+    def test_act_feedback_gap_cancels_a_half_sent_sample_and_queued_actions(self):
+        control = WindowsPolicyControl(execution_rows=None, trajectory_speed_deg_s=0)
+        actions = np.tile(np.r_[self.measured, self.measured], (50, 1))
+        control.submit_prediction(actions, time.time())
+        now = time.perf_counter()
+        token = self.prime_sample(control, now)
+        self.assertTrue(control.write_prediction(lambda *_: None, [(1, b'')], token, side='left'))
+        stale = time.time() - .01
+        control.submit_prediction(actions, stale)
+        self.assertIsNone(control.policy_sample('right', now+.36))
+        self.assertIsNone(control.trajectory.pending)
+        self.assertIsNone(control.cached_sample)
+        self.assertFalse(control.write_prediction(lambda *_: self.fail('late write'), [(1, b'')], token))
+        self.assertFalse(control.submit_prediction(actions, stale))
+        self.assertTrue(control.submit_prediction(actions, time.time()))
+        self.assertGreater(self.prime_sample(control), token)
 
     def test_new_prediction_does_not_preempt_committed_arm_and_gripper_motion(self):
         control=WindowsPolicyControl()

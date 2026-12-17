@@ -25,6 +25,7 @@ wandb/
 *.tflite
 
 # Local work, environments, build output and editor settings
+/local/
 /.work/
 /.vscode/
 .venv/

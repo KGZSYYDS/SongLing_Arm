@@ -18,6 +18,7 @@ import numpy as np
 import can
 from piper_sdk.piper_msgs.msg_v3 import ArmMsgMotorEnableDisableConfig, ArmMsgType, PiperMessage
 from piper_sdk.protocol.protocol_v3 import C_PiperParserV3
+from ui.device_mapping import SIDES, hex_id
 from ui.piper_debug_core import CandleBus, CONTROL_IDS, OFFSETS, joint_target_frames
 from piperx_toolkit.windows_can import adapter_on_port
 from piperx_toolkit.sync_monitor import JointAssembler, JOINT_IDS, TARGET_IDS
@@ -29,6 +30,7 @@ ACTION_FPS = 30
 MAX_INFERENCE_LATENCY = .60
 LOG = logging.getLogger('piper.deployment')
 CAN_OPEN_LOCK = threading.Lock()
+CAN_WAIT_SECONDS = 5
 
 
 def control_time():
@@ -216,13 +218,28 @@ class WindowsPolicyControl:
         self.cached_sample=None
         self.written_sides.clear()
         self.next_policy_tick=0.
+        self.last_chunk_timing=None
+
+    def _discard_delayed_sample(self, now):
+        # A feedback interruption can leave one arm waiting for the other
+        # to consume a sample from before the interruption.
+        if not self.trajectory.adaptive or self.packet is None:
+            return False
+        late = self.cached_sample is not None and now - self.next_policy_tick > .15
+        wall = time.time()
+        if not late and wall - self.packet[1] <= MAX_INFERENCE_LATENCY:
+            return False
+        LOG.warning('discarding_delayed_sample generation=%s feedback_gap=%s', self.generation, late)
+        self.reset_trajectory()
+        self.observation_not_before = wall
+        return True
 
     def request_home(self, *, resume_after=False):
         with self.gate.lock:
             if self.gate.closed:
                 raise RuntimeError('Control window has closed')
             if any(info.get('error') for info in self.telemetry.values()):
-                raise RuntimeError('Resolve the hardware error and reopen the controller')
+                raise RuntimeError('请排除设备故障后重新打开部署窗口')
             self.reset_trajectory()
             self.home_generation += 1
             self.mode = 'homing'
@@ -290,6 +307,8 @@ class WindowsPolicyControl:
     def policy_sample(self, side, now):
         with self.gate.lock:
             if self.mode!='policy' or not self.gate.enabled or self.gate.closed:return None
+            if self._discard_delayed_sample(now):
+                return None
             if self.cached_sample is not None and side not in self.written_sides:
                 return self.cached_sample
             if self.cached_sample is not None and len(self.written_sides)<2:return None
@@ -331,7 +350,7 @@ class WindowsPolicyControl:
             if self.mode == 'homing':
                 raise RuntimeError('请先等待双从臂回零完成')
             if any(info.get('error') for info in self.telemetry.values()):
-                raise RuntimeError('Resolve the reported hardware condition and reopen the controller')
+                raise RuntimeError('请排除设备故障后重新打开部署窗口')
             if not self.startup_home_completed:
                 self.request_home(resume_after=True)
                 return
@@ -362,6 +381,8 @@ class WindowsPolicyControl:
             # a CAN worker is computing targets. Recheck at the send boundary.
             if self.mode != 'policy' or self.cached_sample is None or self.cached_sample[0]!=token:
                 return False
+            if self._discard_delayed_sample(control_time()):
+                return False
             if side is not None and side in self.written_sides:return False
             sent=self.gate.write(writer, frames)
             if sent and side is not None:self.written_sides.add(side)
@@ -390,7 +411,9 @@ class WindowsPolicyControl:
         if len(arms) != 1:
             raise ValueError('Real policy output requires one follower per USB-CAN bus')
         side, (feedback, control) = next(iter(arms.items()))
-        info = dict(state='waiting', sent_targets=0, last_command=None, error=None,
+        label = f'{SIDES[side]}臂（{port} · {hex_id(JOINT_IDS[0]+feedback)}）'
+        info = dict(state='waiting', label=label, wait_reason='正在打开 USB-CAN',
+                    sent_targets=0, last_command=None, error=None,
                     external_control_present=False, external_control_ids=[], warning=None,
                     received_frames=0, bus_error_frames=0, received_ids={})
         self.telemetry[side] = info
@@ -401,8 +424,24 @@ class WindowsPolicyControl:
         target = JointAssembler(args.max_joint_span_ms/1000, control, leader=True)
         dispatch.update({address+control: target for address in (*target.joint_ids, target.gripper_id)})
         last_error = float('-inf')
-        started = control_time()
-        queried = False
+        required = (0x2A1+feedback, *(i+feedback for i in JOINT_IDS), 0x2A8+feedback)
+        queries = 0
+        next_query = 0.
+        wait_since = None
+
+        def wait_for(state, reason):
+            nonlocal wait_since, home_stable_since
+            home_stable_since = None
+            if wait_since is None:
+                wait_since = now
+            info.update(state=state, wait_reason=reason)
+            if now - wait_since >= CAN_WAIT_SECONDS:
+                raise TimeoutError(f'{reason}，等待 {CAN_WAIT_SECONDS} 秒超时')
+
+        def fresh(address, size=8):
+            item = latest.get(address)
+            return item[1] if item and now-item[0] < .15 and len(item[1]) >= size else None
+
         next_send = 0.
         active_mode = None
         last_mode_send = float('-inf')
@@ -423,7 +462,8 @@ class WindowsPolicyControl:
             # Opening active mode itself sends no position/enable/mode command.
             with closing(bus), CANReceiver(bus, stop) as receiver:
                 LOG.info('can_opened side=%s listen_only=false master_required=false', side)
-                monitor.set_status(side, f'USB-CAN {index} · VLA 模型动作输出')
+                monitor.set_status(side, label)
+                started = control_time()
                 while not stop.is_set():
                     frame, received_at, received_wall = receiver.read()
                     now = control_time()
@@ -449,7 +489,7 @@ class WindowsPolicyControl:
                             latest[address] = (received_at, payload)
                             if address == 0x2A1+feedback:
                                 info['controller_status'] = payload.hex(' ')
-                            if address == 0x473 and len(payload) >= 5:
+                            if address == 0x473 and queries and len(payload) >= 5:
                                 axis, maximum, minimum = unpack('>Bhh', payload[:5])
                                 if 1 <= axis <= 6 and minimum < maximum:
                                     limits[axis] = (minimum/10, maximum/10)
@@ -464,26 +504,55 @@ class WindowsPolicyControl:
                         mode = self.mode
                         requested_home_generation = self.home_generation
                     if not enabled:
+                        wait_since = None
+                        info.pop('wait_reason', None)
+                        if not queries:
+                            started = now
                         if info['state'] != 'error':
                             info['state'] = 'stopped'
                         continue
-                    if not queried and now-started > 1:
-                        required = [0x2A1+feedback, 0x2A8+feedback, *(i+feedback for i in JOINT_IDS)]
-                        missing = [hex(a) for a in required if a not in latest or now-latest[a][0] >= .15]
-                        info['missing_feedback_ids'] = missing
-                        if missing:
-                            info['state'] = 'waiting_feedback'
-                            continue
-                        LOG.info('can_query_limits side=%s switching_to_transmit=true', side)
-                        bus.set_listening(False)
-                        self.gate.write(bus.send, [(0x472, bytes([axis, 1, 0, 0, 0, 0, 0, 0])) for axis in range(1, 7)])
-                        queried = True
-                        started = now
-                    if not queried or len(limits) != 6 or now-started < .5 or now-last_error < .5:
-                        info['state'] = 'waiting_joint_limits' if len(limits) != 6 else 'waiting_bus_settle'
-                        continue
                     if now < next_send:
                         continue
+                    # Missing feedback can itself prevent the next prediction.
+                    feedback_frames = [fresh(a) for a in required]
+                    status, *q_parts, grip = feedback_frames
+                    info.update(controller_status=status.hex(' ') if status is not None else None,
+                                feedback_fresh=dict(status=status is not None,
+                                                    joints=[p is not None for p in q_parts], gripper=grip is not None))
+                    if None in feedback_frames:
+                        missing = [a for a, p in zip(required, feedback_frames) if p is None]
+                        info['missing_feedback_ids'] = [hex(a) for a in missing]
+                        detail = '收到 0 帧' if not info['received_frames'] else '缺少 ' + '、'.join(map(hex_id, missing))
+                        wait_for('waiting_feedback', f'等待 CAN 反馈（{detail}）')
+                        continue
+                    info['missing_feedback_ids'] = []
+                    if not queries:
+                        if now-started < 1:
+                            wait_for('waiting', '正在确认 CAN 反馈')
+                            continue
+                        wait_since = started = now
+                    if len(limits) != 6:
+                        missing = [i for i in range(1, 7) if i not in limits]
+                        axes = '、'.join(f'J{i}' for i in missing)
+                        wait_for('waiting_joint_limits', f'等待关节限位（已收 {len(limits)}/6，缺 {axes}）')
+                        if queries < 3 and now >= next_query:
+                            frames = [(0x472, bytes([axis, 1, 0, 0, 0, 0, 0, 0])) for axis in missing]
+                            if self.gate.write(bus.send, frames):
+                                next_query = now + 1
+                                queries += 1
+                                LOG.info('can_query_limits side=%s attempt=%s axes=%s', side, queries, missing)
+                        continue
+                    if now-started < .5 or now-last_error < .5:
+                        wait_for('waiting_bus_settle', '等待 CAN 总线稳定')
+                        continue
+                    motors = [fresh(i, 6) for i in range(0x261, 0x267)]
+                    info['motor_enabled'] = [bool(m[5]&64) if m is not None else None for m in motors]
+                    if None in motors:
+                        axes = '、'.join(f'J{i}' for i, m in enumerate(motors, 1) if m is None)
+                        wait_for('waiting_motor_feedback', f'等待电机反馈（缺 {axes}）')
+                        continue
+                    wait_since = None
+                    info.pop('wait_reason', None)
                     is_home = mode == 'homing'
                     if is_home:
                         if home_generation != requested_home_generation:
@@ -491,6 +560,7 @@ class WindowsPolicyControl:
                             home_started, home_stable_since = now, None
                             enable_started = None
                         if info.get('home_generation') == home_generation and info.get('homed'):
+                            info['state'] = 'homed'
                             continue
                         generation, row_index = home_generation, None
                     else:
@@ -499,20 +569,6 @@ class WindowsPolicyControl:
                             continue
                         _, captured, published, generation = packet
                         row_index = None
-                    def fresh(address, size=8):
-                        item = latest.get(address)
-                        return item[1] if item and now-item[0] < .15 and len(item[1]) >= size else None
-                    status = fresh(0x2A1+feedback)
-                    q_parts = [fresh(i+feedback) for i in JOINT_IDS]
-                    grip = fresh(0x2A8+feedback)
-                    motors = [fresh(i, 6) for i in range(0x261, 0x267)]
-                    info.update(controller_status=status.hex(' ') if status is not None else None,
-                                motor_enabled=[bool(m[5]&64) if m is not None else None for m in motors],
-                                feedback_fresh=dict(status=status is not None,
-                                                    joints=[p is not None for p in q_parts], gripper=grip is not None))
-                    if status is None or any(part is None for part in q_parts) or grip is None:
-                        info['state'] = 'waiting_feedback'
-                        continue
                     validate_controller_status(status, side)
                     measured = np.r_[np.deg2rad([raw/1000 for part in q_parts for raw in unpack('>ii', part)]), unpack('>i', grip[:4])[0]/1_000_000]
                     info.update(measured=measured.tolist(), measured_at=now,
@@ -522,9 +578,6 @@ class WindowsPolicyControl:
                     command = policy_target(desired, measured, [limits[i] for i in range(1, 7)])
                     speed = self.home_speed_ratio if is_home else self.speed_ratio
                     following = not is_home
-                    if any(m is None for m in motors):
-                        info['state'] = 'waiting_motor_feedback'
-                        continue
                     if not all(m[5]&64 for m in motors):
                         if info['sent_targets'] and not is_home:
                             raise RuntimeError(f'{side}: a motor was disabled during output; stopping without re-enable')
@@ -540,7 +593,7 @@ class WindowsPolicyControl:
                                 active_mode, last_mode_send = (speed,following), now
                                 LOG.info('motors_enable_requested side=%s enabled_before=%s', side, info['motor_enabled'])
                         elif now-enable_started > 5:
-                            raise RuntimeError(f'{side}: motor enable feedback timed out: {info["motor_enabled"]}')
+                            raise RuntimeError(f'等待电机使能超时，六轴使能反馈 {info["motor_enabled"]}')
                         info['state'] = 'waiting_motor_enable'
                         continue
                     if enable_started is not None:
@@ -559,7 +612,7 @@ class WindowsPolicyControl:
                         else:
                             home_stable_since = None
                         if now-home_started > 120:
-                            raise RuntimeError(f'{side}: homing timed out; max_error_deg={error_deg:.3f}')
+                            raise RuntimeError(f'回零超时，最大关节误差 {error_deg:.3f}°，要求不超过 0.5°')
                     else:
                         point=self.policy_sample(side,now)
                         if point is None:
@@ -595,10 +648,12 @@ class WindowsPolicyControl:
                                              sample_token=None if is_home else token,
                                              measured=measured.tolist(), received_feedback_age_ms=(now-received_at)*1000)
         except Exception as exc:
-            LOG.exception('can_worker_failed side=%s reason=%s', side, exc)
-            info.update(state='error', error=str(exc))
-            monitor.set_status(side, '控制输出已停止', str(exc))
+            error = f'{label}：{exc}'
+            info.pop('wait_reason', None)
+            info.update(state='error', error=error)
             self.stop_output()
+            LOG.exception('can_worker_failed side=%s reason=%s', side, error)
+            monitor.set_status(side, '控制输出已停止', error)
         finally:
             # Deliberately no hold, disable, reset, or mode frame here.
             info['state'] = 'closed' if self.gate.closed else info['state']

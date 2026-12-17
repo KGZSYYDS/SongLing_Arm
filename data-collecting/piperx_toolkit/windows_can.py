@@ -76,6 +76,8 @@ def discover_arms(exclude_ports=()):
         groups = [ArmChannel(index, port, first, offset) for first, (role, offset, ids) in GROUPS.items()
                   if role == "follower" and seen.issuperset(ids)]
         error = f"USB-CAN {index}: {errors} 个错误帧" if errors else None
+        if not groups and not error:
+            error = f"USB-CAN {port} 未收到完整的从臂关节反馈"
         return groups, error
 
     with ThreadPoolExecutor() as pool:

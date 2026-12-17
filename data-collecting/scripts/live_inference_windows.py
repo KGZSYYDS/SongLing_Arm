@@ -13,23 +13,43 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/'piper_sdk'), str(ROOT/'data-collecting'),
-                str(ROOT/'.work/live-inference-deps'), str(ROOT/'vla/scripts'),
+                str(ROOT/'local/live-inference-deps'), str(ROOT/'vla/scripts'),
                 str(ROOT/'vla/packages/openpi-client/src')]
 
 import numpy as np
 from PIL import Image, ImageTk
-from ui.device_mapping import arm_pairs, load_device_settings
+from ui.device_mapping import load_device_settings
 from piperx_toolkit.capture import CaptureSession
+from piperx_toolkit.desktop import CaptureApp
 from piperx_toolkit.sync_episode import EpisodeStore
-from piperx_toolkit.sync_monitor import JOINT_IDS, TARGET_IDS
 from piperx_toolkit.deploy.artifact_writer import LatestArtifactWriter
 from openpi_client import msgpack_numpy
 from websockets.sync.client import connect
 
 CAMERAS = ('front', 'left_wrist', 'right_wrist')
 SIDES = ('left', 'right')
+ARM_STATUS = {
+    'homed': '已回零', 'homing': '回零中', 'waiting_motor_enable': '等待使能',
+    'waiting_prediction': '等待预测', 'waiting_shared_sample': '等待双臂同步',
+    'output': '正在下发', 'stopped': '已停止', 'error': '设备异常', 'closed': '已关闭',
+}
 MODEL_CAMERAS = ('cam_high', 'cam_left_wrist', 'cam_right_wrist')
 LOG = logging.getLogger('piper.deployment')
+
+
+def control_message(control):
+    arms = control['arms']
+    errors = [arm['error'] for arm in arms.values() if arm.get('error')]
+    if errors:
+        return '已停止双臂输出 | ' + ' | '.join(errors) + ' | 排除故障后请重新打开部署窗口'
+    if not control['enabled']:
+        return '回零完成，等待恢复输出' if control['homing']['state'] == 'completed' else '动作输出已停止'
+    waiting = [f"{arm['label']} {arm['wait_reason']}" for arm in arms.values() if arm.get('wait_reason')]
+    if waiting:
+        return ' | '.join(waiting)
+    if control['mode'] == 'homing':
+        return '双从臂回零中，完成后开始推理' if control['homing']['resume_after'] else '双从臂回零中'
+    return ''
 
 
 def configure_logging(output, directory=None):
@@ -48,6 +68,22 @@ def configure_logging(output, directory=None):
 
 
 class LiveInference:
+    server_name = '模型服务'
+    response_timeout = 15
+
+    def connect_model(self):
+        return connect(f'ws://{self.args.host}:{self.args.port}', compression=None,
+                       max_size=16*1024*1024, open_timeout=5, close_timeout=1)
+
+    def retry_model(self):
+        self.stop.wait(2)
+
+    def read_prediction(self, ws, stamp):
+        payload = ws.recv(timeout=self.response_timeout)
+        if isinstance(payload, str):
+            raise RuntimeError(payload)
+        return msgpack_numpy.unpackb(payload)
+
     def prepare_request(self, observation):
         from piper_inference import resize_observation
         return resize_observation(observation)
@@ -63,20 +99,22 @@ class LiveInference:
         LOG.info('startup pid=%s execute=%s endpoint=%s:%s trajectory_speed_deg_s=%s strategy=coherent_smoothed_trajectory devices=%s',
                  os.getpid(), args.execute, args.host, args.port, args.trajectory_speed_deg_s,
                  json.dumps(self.settings, ensure_ascii=False))
-        pairs = arm_pairs(self.settings)
-        if set(pairs) != set(SIDES) or any(not self.settings.get(c) for c in CAMERAS):
-            raise ValueError('The saved collector configuration must specify both followers and all three cameras')
-        bindings = {side: (pair.port, pair.follower-JOINT_IDS[0], pair.leader-TARGET_IDS[0])
-                    for side, pair in pairs.items()}
+        cameras, bindings = CaptureApp.assignments(self.settings)
+        if set(bindings) != set(SIDES) or set(cameras) != set(CAMERAS):
+            raise ValueError('请在数采配置中指定左右从臂和三路相机')
         self.control = None
         if args.execute:
+            if any(target is None for _, _, target in bindings.values()):
+                raise ValueError('数采配置缺少控制 ID，请核对左右臂的主臂目标 ID')
+            if bindings['left'][0] == bindings['right'][0]:
+                raise ValueError('部署需要左右从臂分别使用独立的 USB-CAN 端口')
             from piperx_toolkit.deploy.windows_policy_control import WindowsPolicyControl
             self.control = WindowsPolicyControl(trajectory_speed_deg_s=args.trajectory_speed_deg_s,
                                                  auto_home=args.auto_home, home_speed_ratio=args.home_speed_ratio,
                                                  execution_rows=args.execution_rows,output_hz=args.output_hz,
                                                  trace_path=args.log_file.with_suffix('.actions.jsonl'))
         self.session = CaptureSession(EpisodeStore(self.output/'unused_recording_directory'),
-                                      {c: self.settings[c] for c in CAMERAS}, bindings,
+                                      cameras, bindings,
                                       can_worker_target=self.control.can_worker if self.control else None)
         self.stop = threading.Event()
         self.lock = threading.Lock()
@@ -125,18 +163,16 @@ class LiveInference:
 
     def run(self):
         while not self.stop.is_set():
+            model_request = True
             try:
-                with connect(f'ws://{self.args.host}:{self.args.port}', compression=None,
-                             max_size=16*1024*1024, open_timeout=5, close_timeout=1) as ws:
+                with self.connect_model() as ws:
                     self.connection = ws
                     metadata = msgpack_numpy.unpackb(ws.recv(timeout=5))
                     self.validate_server_metadata(metadata)
+                    model_request = False
                     LOG.info('model_connected checkpoint=%s', metadata.get('checkpoint'))
                     while not self.stop.is_set():
                         if self.control and not self.control.inference_allowed():
-                            with self.lock:
-                                self.error = ('双从臂回零中，完成后开始推理' if self.control.mode == 'homing'
-                                              else '动作输出已停止；可回零或恢复输出')
                             self.stop.wait(.03)
                             continue
                         ready = self.observation()
@@ -153,14 +189,17 @@ class LiveInference:
                             continue
                         execution_step=self.control.capture_execution_step() if self.control else None
                         start = time.perf_counter()
-                        ws.send(msgpack_numpy.packb(self.prepare_request(obs)))
-                        payload = ws.recv(timeout=15)
-                        if isinstance(payload, str):
-                            raise RuntimeError(payload)
-                        result = msgpack_numpy.unpackb(payload)
+                        request = msgpack_numpy.packb(self.prepare_request(obs))
+                        model_request = True
+                        ws.send(request)
+                        result = self.read_prediction(ws, stamp)
+                        if result is None:
+                            model_request = False
+                            continue
                         actions = np.asarray(result['actions'], dtype=np.float32)
                         if actions.shape != (50, 14) or not np.isfinite(actions).all():
                             raise ValueError('Invalid policy actions')
+                        model_request = False
                         elapsed = (time.perf_counter()-start)*1000
                         accepted = self.control.submit_prediction(actions, stamp,execution_step=execution_step) if self.control else False
                         result_at = time.perf_counter()
@@ -194,11 +233,15 @@ class LiveInference:
                         if self.args.inference_hz > 0:
                             self.stop.wait(max(0., 1/self.args.inference_hz-(time.perf_counter()-start)))
             except Exception as exc:
+                if self.stop.is_set():
+                    break
                 self.error = f'{type(exc).__name__}: {exc}'
-                if not self.stop.is_set():
-                    LOG.exception('inference_failed reason=%s', self.error)
+                LOG.exception('inference_failed reason=%s', self.error)
                 print(self.error, flush=True)
-                self.stop.wait(2)
+                if model_request:
+                    self.retry_model()
+                else:
+                    self.stop.wait(2)
             finally:
                 self.connection = None
 
@@ -238,10 +281,13 @@ def show_preview(runtime):
     root.geometry('1360x820')
     root.minsize(1100, 680)
     root.option_add('*Font', '{Microsoft YaHei UI} 10')
-    heading = (label+' · 双从臂 + 三相机 · 同步轨迹平滑 · '+str(runtime.args.trajectory_speed_deg_s)+'°/s' if runtime.control
+    speed = runtime.args.trajectory_speed_deg_s
+    timing = f'{speed:g}°/s' if speed else '关节按模型帧率执行 · 夹爪限速保留'
+    heading = (label+' · 双从臂 + 三相机 · 同步轨迹平滑 · '+timing if runtime.control
                else f'双从臂 + 三相机 · 实时 {label} 推理（只读预览）')
     ttk.Label(root, text=heading, font=('Microsoft YaHei UI', 15, 'bold')).pack(pady=8)
-    ttk.Label(root, text=f'模型服务 {runtime.args.host}:{runtime.args.port}  |  指令：{runtime.args.prompt}').pack()
+    server = ttk.Label(root)
+    server.pack()
     ttk.Label(root, text=f'日志：{runtime.args.log_file}', wraplength=1300).pack()
     pictures = ttk.Frame(root)
     pictures.pack(fill='x', padx=10, pady=8)
@@ -288,6 +334,7 @@ def show_preview(runtime):
     previous = {}
 
     def refresh():
+        server.configure(text=f'{runtime.server_name} {runtime.args.host}:{runtime.args.port}  |  指令：{runtime.args.prompt}')
         snapshot = runtime.session.monitor.snapshot()
         for name in CAMERAS:
             frame = snapshot['sample']['cameras'].get(name)
@@ -298,15 +345,17 @@ def show_preview(runtime):
                 labels[name].configure(image=photos[name], text='')
                 previous[name] = frame['jpeg']
         sources = snapshot['sources']
-        health = '  |  '.join(f'{name}: {s["rate"]:.0f}Hz / {s["age_ms"]}ms'+(f' {s["error"]}' if s['error'] else '')
+        health = '  |  '.join(f'{name}: {s["rate"]:.0f}Hz / {s["age_ms"]}ms'
+                             +(f' {s["error"]}' if s['error'] and not (runtime.control and name in SIDES) else '')
                              for name, s in sources.items())
+        control = runtime.control.snapshot() if runtime.control else None
         with runtime.lock:
             latest = runtime.latest
         if latest:
             report, actions, _ = latest
             state = np.asarray(report['state'])
             scale = np.asarray([180/np.pi]*6+[1000]+[180/np.pi]*6+[1000])
-            trajectory = runtime.control.snapshot().get('trajectory') if runtime.control else None
+            trajectory = control.get('trajectory') if control else None
             selected = np.asarray(trajectory['target']) if trajectory and trajectory['target'] is not None else actions[0]
             current, target, delta = state*scale, selected*scale, (selected-state)*scale
             for side_index, side in enumerate(SIDES):
@@ -332,29 +381,29 @@ def show_preview(runtime):
                     table.set(f'{side}6', 'current', f'{grips[-1].value:.3f}')
         # Hardware errors and external-controller warnings must remain visible
         # even when no camera observation/inference has completed yet.
-        if runtime.control:
-            control = runtime.control.snapshot()
+        if control:
+            message = control_message(control)
+            if message:
+                text = message+'\n'
             states = []
             for side, arm in control['arms'].items():
-                states.append(f'{side}: {arm["state"]} / {arm["sent_targets"]}次'
-                              +(f' / {arm["error"]}' if arm['error'] else '')
+                state = ARM_STATUS.get(arm['state'], '等待设备')
+                if arm['state'] == 'homing' and 'home_error_deg' in arm:
+                    state += f'（最大误差 {arm["home_error_deg"]:.2f}°）'
+                states.append(f'{arm["label"]} {state} / {arm["sent_targets"]}次'
                               +(f' / {arm["warning"]}' if arm.get('warning') else ''))
                 if arm.get('last_command') is not None:
                     sent = np.asarray(arm['last_command'])*np.r_[[180/np.pi]*6, 1000]
                     for i in range(7):
                         table.set(f'{side}{i}', 'sent', f'{sent[i]:.3f}')
-            total_sent = sum(arm['sent_targets'] for arm in control['arms'].values())
             errors = any(arm.get('error') for arm in control['arms'].values())
             warnings = any(arm.get('warning') for arm in control['arms'].values())
-            label = ('双从臂回零中' if control['mode'] == 'homing' else
-                     '回零完成，等待恢复输出' if control['homing']['state'] == 'completed' and not control['enabled'] else
-                     '正在下发' if control['enabled'] and total_sent else '等待下发' if control['enabled'] else '输出已停止')
-            timing = control.get('chunk_timing')
-            if timing and control['mode'] == 'policy':
+            if not message and control.get('chunk_timing'):
                 trajectory=control['trajectory']
-                label += f' | 轨迹块 {trajectory["active_generation"]} / 帧 {trajectory["block_completed"]}/{trajectory["block_rows"]}'
-            footer.configure(text=label+' | '+' | '.join(states),
+                states.append(f'轨迹块 {trajectory["active_generation"]} / 帧 {trajectory["block_completed"]}/{trajectory["block_rows"]}')
+            footer.configure(text=' | '.join(states),
                              foreground='#b42318' if errors else '#966000' if warnings else '#165d28')
+            status.configure(foreground='#b42318' if errors else '#165d28')
             (runtime.output/'control_status.json').write_text(json.dumps(control, indent=2, ensure_ascii=False), encoding='utf-8')
         status.configure(text=text+health)
         if runtime.error and latest and not runtime.control:
@@ -386,7 +435,8 @@ def main(argv=None, *, defaults=None, runtime_class=LiveInference):
     mode.add_argument('--execute', action='store_true', help='Send model joint and gripper actions to the followers')
     mode.add_argument('--preview', action='store_false', dest='execute', help='Read-only camera and model-action preview')
     parser.set_defaults(execute=False)
-    parser.add_argument('--trajectory-speed-deg-s',type=float,default=10.,help='Joint trajectory speed after common retiming; high-follow SDK speed byte is not used as a limit')
+    parser.add_argument('--trajectory-speed-deg-s', type=float, default=10.,
+                        help='Joint speed limit in degrees/s. Use 0 for model timing with smooth transitions. Gripper limits still apply.')
     parser.add_argument('--execution-rows',type=int,default=25,help='Committed consecutive model rows before switching to a newer prediction')
     parser.add_argument('--output-hz',type=float,default=50.,help='Synchronized whole-vector interpolation output frequency')
     parser.add_argument('--auto-home', action=argparse.BooleanOptionalAction, default=True,
@@ -395,6 +445,8 @@ def main(argv=None, *, defaults=None, runtime_class=LiveInference):
     if defaults:
         parser.set_defaults(**defaults)
     args = parser.parse_args(argv)
+    if not np.isfinite(args.trajectory_speed_deg_s) or args.trajectory_speed_deg_s < 0:
+        parser.error('--trajectory-speed-deg-s must be finite and nonnegative')
     if args.inference_hz < 0:
         parser.error('--inference-hz must be nonnegative')
     args.log_file = configure_logging(args.output, args.log_directory)
@@ -406,7 +458,13 @@ def main(argv=None, *, defaults=None, runtime_class=LiveInference):
     try:
         if args.headless:
             deadline = time.monotonic()+args.duration
-            while time.monotonic() < deadline:
+            while True:
+                if runtime.control:
+                    control = runtime.control.snapshot()
+                    if any(arm.get('error') for arm in control['arms'].values()):
+                        raise RuntimeError(control_message(control))
+                if time.monotonic() >= deadline:
+                    break
                 time.sleep(.2)
             print('SOURCES', json.dumps(runtime.session.monitor.snapshot()['sources'], ensure_ascii=True), flush=True)
             if runtime.count == 0:

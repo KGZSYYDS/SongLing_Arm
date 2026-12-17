@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 
 
-SETTINGS_PATH = Path(__file__).resolve().parents[1] / ".work" / "data-collecting" / "desktop.json"
-ALIASES_PATH = SETTINGS_PATH.parents[1] / "piper-debug" / "aliases.json"
+DEVICE_DIR = Path(__file__).resolve().parents[1] / "local" / "device"
+SETTINGS_PATH = DEVICE_DIR / "desktop.json"
+ALIASES_PATH = DEVICE_DIR / "aliases.json"
 CURRENT_PROFILE = "当前"
 NEW_PROFILE = "new"
 SIDES = {"left": "左", "right": "右"}

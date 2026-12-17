@@ -4,13 +4,100 @@ import sys
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from piperx_toolkit.can_input import can_frames, socketcan_ports
+from piperx_toolkit.can_input import ArmChannel, can_frames, discover_arms, socketcan_ports
+from piperx_toolkit.capture import CaptureSession
 from piperx_toolkit.desktop import CameraPreview, CaptureApp
+from piperx_toolkit.sync_monitor import Frame
 from ui.device_mapping import CURRENT_PROFILE, NEW_PROFILE, load_device_settings, save_device_settings
 
 
+@unittest.skipUnless(sys.platform == 'win32', 'Windows USB-CAN')
+class WindowsCaptureTests(unittest.TestCase):
+    def test_discovery_preserves_port_keys_and_ignores_busy_ports(self):
+        from piperx_toolkit import windows_can
+
+        busy, free = object(), object()
+        with patch.object(windows_can, 'scan_adapters', return_value=[busy, free]), \
+             patch.object(windows_can, 'usb_port', side_effect=lambda dev, i: ('2:2', '2:1.4')[i]), \
+             patch.object(windows_can, 'CandleBus') as bus, \
+             patch.object(windows_can, 'monotonic', side_effect=[0, .1, .2, .3, 1.1]):
+            bus.return_value.read.side_effect = [
+                ('rx', address, bytes(8), 0, None, False, False) for address in (0x2B5, 0x2B6, 0x2B7)
+            ]
+            self.assertEqual(socketcan_ports(), {})
+            arms, errors = discover_arms(exclude_ports={'2:2'})
+        bus.assert_called_once_with(1, listening=True, device=free)
+        self.assertEqual(arms, [ArmChannel('2:1.4', 0x2B5)])
+        self.assertEqual(arms[0].key, '2:1.4:2B5')
+        self.assertEqual(errors, [])
+
+    def test_silent_adapter_reports_missing_feedback(self):
+        from piperx_toolkit import windows_can
+
+        with patch.object(windows_can, 'scan_adapters', return_value=[object()]), \
+             patch.object(windows_can, 'usb_port', return_value='2:1'), \
+             patch.object(windows_can, 'CandleBus') as bus, \
+             patch.object(windows_can, 'monotonic', side_effect=[0, .1, 1.1]):
+            bus.return_value.read.return_value = None
+            arms, errors = discover_arms()
+        self.assertFalse(arms)
+        self.assertIn('2:1', errors[0])
+
+    def test_listen_only_filters_echo_and_closes_after_first_frame(self):
+        from piperx_toolkit import windows_can
+
+        device = object()
+        labels = []
+        with patch.object(windows_can, 'adapter_on_port', return_value=(1, device)), \
+             patch.object(windows_can, 'CandleBus') as bus:
+            bus.return_value.read.side_effect = [
+                ('echo', 0x165, bytes(8), 0, None, False, False),
+                ('rx', 0x2B5, bytes(8), 0, None, False, False),
+            ]
+            with can_frames('2:1.4', Event(), labels.append) as frames:
+                self.assertEqual(next(frames)[:2], (0x2B5, bytes(8)))
+            bus.assert_called_once_with(1, listening=True, device=device)
+            bus.return_value.send.assert_not_called()
+            bus.return_value.close.assert_called_once_with()
+        self.assertEqual(labels, ['USB-CAN 1'])
+
+
+class CaptureProfileTests(unittest.TestCase):
+    def test_full_feedback_recording_blocks_missing_cameras_and_followers(self):
+        with patch('piperx_toolkit.capture.camera_worker'):
+            session = CaptureSession(Mock(), {'front': 'serial'}, {}, require_all_sources=True)
+            try:
+                session.monitor.add_frame('front', Frame(1, 1, b'jpeg', 'global_time'))
+                snapshot = session.monitor.snapshot()
+                self.assertFalse(snapshot['record_ready'])
+                self.assertEqual(snapshot['layout']['required_targets'], [])
+                with self.assertRaises(RuntimeError):
+                    session.monitor.start_episode()
+            finally:
+                session.disconnect()
+
+    def test_feedback_only_preserves_target_ids_for_explicit_target_capture(self):
+        saved = {'left': '2:1:2A5', 'right': '2:2.4:2B5', 'left_target': '0x155',
+                 'right_target': '0x165', 'feedback_only': True}
+        with tempfile.TemporaryDirectory() as directory:
+            path = save_device_settings(saved, Path(directory) / 'desktop.json')
+            app = CaptureApp.__new__(CaptureApp)
+            app.session = app.pending_profile = app.active_profile = None
+            app.profiles = {CURRENT_PROFILE: path}
+            app.profile = Mock()
+            app.profile.get.return_value = CURRENT_PROFILE
+            app.queue_configuration = Mock()
+            for required, expected in ((False, (None, None)), (True, (0, 0x10))):
+                app.require_targets = required
+                app.select_profile()
+                _, arms = app.assignments(app.queue_configuration.call_args.args[1])
+                self.assertEqual((arms['left'][2], arms['right'][2]), expected)
+            self.assertEqual(load_device_settings(path), saved)
+
+
+@patch('piperx_toolkit.can_input.windows_can', None)
 class LinuxCaptureTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux sysfs USB layout')
     def test_usb_mapping_survives_interface_renumbering(self):
@@ -44,7 +131,7 @@ class LinuxCaptureTests(unittest.TestCase):
             bus.assert_called_once_with(interface='socketcan', channel='can1', receive_own_messages=False)
 
     def test_follower_feedback_can_be_configured_without_leader(self):
-        cameras, arms = CaptureApp.assignments(None, {
+        cameras, arms = CaptureApp.assignments({
             'front': 'camera-serial', 'left': 'usb-a:2B5',
             'right': 'usb-b:2A5', 'right_target': '0x155',
         })
@@ -90,7 +177,7 @@ class LinuxCaptureTests(unittest.TestCase):
                 draft={'front': '243322073498', 'left': 'usb-a:2A5'},
                 errors=[],
                 recording=lambda: False,
-                assignments=lambda settings: CaptureApp.assignments(None, settings),
+                assignments=CaptureApp.assignments,
                 refresh_profiles=lambda: None,
                 refresh_controls=lambda: None,
                 profile=SimpleNamespace(set=profile_values.append),

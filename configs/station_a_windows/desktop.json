@@ -1,0 +1,11 @@
+{
+  "front": "152222073747",
+  "left_wrist": "948122073564",
+  "right_wrist": "242522070231",
+  "left": "2:1:2A5",
+  "left_target": "0x155",
+  "feedback_only": true,
+  "fixed": true,
+  "right": "2:2.4:2B5",
+  "right_target": "0x165"
+}

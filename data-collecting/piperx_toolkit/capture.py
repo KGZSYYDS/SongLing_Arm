@@ -513,8 +513,10 @@ def camera_devices(*, timeout=10):
 
 class CaptureSession:
     def __init__(self, store: EpisodeStore, cameras: dict[str, str], arms: dict[str, tuple[str, int, int | None]],
-                 *, mock: bool = False, require_targets: bool = False, can_worker_target=None):
+                 *, mock: bool = False, require_targets: bool = False, require_all_sources: bool = False,
+                 can_worker_target=None):
         args = CaptureSettings(mock=mock)
+        require_all_sources = require_all_sources or require_targets
         self.stop = threading.Event()
         self.home_requests = {} if mock else {port: Queue() for port, _, _ in arms.values()}
         workers = []
@@ -522,7 +524,7 @@ class CaptureSession:
             req_targets = ARM_NAMES if require_targets else ()
             self.monitor = Monitor(
                 args, CAMERA_NAMES, ARM_NAMES, store,
-                required_targets=req_targets, require_all_sources=require_targets,
+                required_targets=req_targets, require_all_sources=require_all_sources,
                 hold_targets=True,
             )
             workers.extend((mock_camera_worker, (name, args)) for name in CAMERA_NAMES)
@@ -533,7 +535,7 @@ class CaptureSession:
             req_targets = ARM_NAMES if require_targets else configured_targets
             self.monitor = Monitor(
                 args, tuple(cameras), tuple(arms), store,
-                required_targets=req_targets, require_all_sources=require_targets,
+                required_targets=req_targets, require_all_sources=require_all_sources,
                 hold_targets=True,
             )
             self.monitor.layout["can_ids"] = {

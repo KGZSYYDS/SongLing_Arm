@@ -271,6 +271,10 @@ class CaptureApp:
                 settings.pop("fixed", None)
             else:
                 settings = load_device_settings(self.profiles[name])
+                # Deployment shares this file and still needs the two target IDs.
+                if settings.get("feedback_only") is True and not self.require_targets:
+                    for side in ARM_LABELS:
+                        settings.pop(f"{side}_target", None)
             self.assignments(settings)
         except (KeyError, OSError, ValueError) as error:
             self.errors.append(str(error))
@@ -281,7 +285,8 @@ class CaptureApp:
             return
         self.queue_configuration(name, settings, discover=name == NEW_PROFILE and name != self.active_profile)
 
-    def assignments(self, settings):
+    @staticmethod
+    def assignments(settings):
         cameras = {name: settings[name] for name in CAMERA_LABELS if settings.get(name)}
         if any(not isinstance(serial, str) for serial in cameras.values()):
             raise ValueError("相机序列号必须是字符串")
@@ -331,7 +336,8 @@ class CaptureApp:
         self.reported_record_error = None
         cameras, bindings = self.assignments(settings)
         if cameras or bindings:
-            self.session = CaptureSession(self.store, cameras, bindings, require_targets=self.require_targets)
+            self.session = CaptureSession(self.store, cameras, bindings, require_targets=self.require_targets,
+                                          require_all_sources=settings.get("feedback_only") is True)
             self.session_ports = {binding[0] for binding in bindings.values()}
             self.state.set("等待设备数据")
         else:
@@ -672,6 +678,7 @@ class CaptureApp:
         if self.session:
             data = self.session.monitor.snapshot()
             messages.extend(f"{name} · {source['error']}" for name, source in data["sources"].items() if source["error"])
+            messages.extend(data["readiness_issues"])
         messagebox.showinfo("报错", "\n".join(dict.fromkeys(messages)) or "无", parent=self.root)
 
     def recording(self):
@@ -766,6 +773,8 @@ class CaptureApp:
                         status = f"已保存 · {rec['frames']} 帧"
                     elif rec["error"]:
                         status = "删除失败" if self.session.monitor.writer.discard_requested.is_set() else "录制失败"
+                if snapshot["readiness_issues"] and (not rec or rec["saved"] or rec["discarded"]):
+                    status = snapshot["readiness_issues"][0]
                 if self.session.stop.is_set():
                     status = "读取配置" if self.pending_profile else "断开中"
                 self.state.set(self.selection_error or status)

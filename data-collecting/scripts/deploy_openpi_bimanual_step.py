@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     env.add_argument(
         "--desktop-config",
         default=None,
-        help="Optional desktop collector JSON (e.g. .work/data-collecting/desktop.json) to resolve cameras and CAN ports.",
+        help="Optional desktop collector JSON (e.g. local/device/desktop.json) to resolve cameras and CAN ports.",
     )
     env.add_argument("--backend", default="sdk", choices=["sdk", "mock"])
     env.add_argument("--camera-backend", default="realsense", choices=["realsense", "mock", "opencv"])

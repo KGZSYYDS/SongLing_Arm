@@ -2,6 +2,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+from unittest.mock import patch
 
 import torch
 
@@ -9,11 +10,11 @@ import torch
 UPSTREAM_COMMIT = "742c753c0d4a5d87076c8f69e5628c79a8cc5488"
 
 
-def build_model(config, upstream=None):
+def build_model(config, upstream=None, *, pretrained=True):
     upstream = Path(upstream or Path(__file__).parent / "upstream_act")
     sys.path.insert(0, str(upstream))
     sys.path.insert(0, str(upstream / "detr"))
-    from detr.models import build_ACT_model
+    from detr.models import backbone, build_ACT_model
 
     args = SimpleNamespace(
         backbone="resnet18", dilation=False, masks=False,
@@ -22,7 +23,11 @@ def build_model(config, upstream=None):
             k: config[k] for k in (
                 "camera_names", "lr_backbone", "hidden_dim", "dim_feedforward",
                 "enc_layers", "dec_layers", "nheads", "dropout")})
-    return build_ACT_model(args)
+    if pretrained:
+        return build_ACT_model(args)
+    # The pinned builder downloads ImageNet weights on rank zero. ACT checkpoints include them.
+    with patch.object(backbone, "is_main_process", return_value=False):
+        return build_ACT_model(args)
 
 
 def normalize_images(images):
@@ -41,9 +46,11 @@ class ACTInference:
         if ckpt["format"] != "songling-act-v1":
             raise ValueError("Unsupported ACT checkpoint")
         self.device = device
+        self.step = ckpt["step"]
+        self.validation = ckpt.get("validation")
         self.config = ckpt["config"]
         self.stats = {k: torch.tensor(v, device=device) for k, v in ckpt["stats"].items()}
-        self.model = build_model(self.config, upstream).to(device).eval()
+        self.model = build_model(self.config, upstream, pretrained=False).to(device).eval()
         self.model.load_state_dict(ckpt["model"], strict=True)
 
     @torch.inference_mode()
