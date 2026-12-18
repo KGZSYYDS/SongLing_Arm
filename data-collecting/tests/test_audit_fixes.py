@@ -1,6 +1,7 @@
 """覆盖代码隐患审计中复现的全部高危问题回归测试。"""
 from __future__ import annotations
 
+from contextlib import closing
 import importlib.util
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import struct
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -50,7 +52,7 @@ def _make_synthetic_episode(
     assert ok
     jpg = buf.tobytes()
 
-    with sqlite3.connect(db_path) as db:
+    with closing(sqlite3.connect(db_path)) as db, db:
         db.executescript(
             """
             CREATE TABLE metadata (value TEXT NOT NULL);
@@ -212,7 +214,7 @@ class AuditRegressionTests(unittest.TestCase):
             root = Path(tmp)
             ep = root / "episode-20261213-000010-eeeeeeee.sqlite3"
             _make_synthetic_episode(ep, fps=30.0, n_frames=40, include_targets=True)
-            with sqlite3.connect(ep) as db:
+            with closing(sqlite3.connect(ep)) as db, db:
                 rows = db.execute("SELECT idx, timestamp, value FROM samples ORDER BY idx").fetchall()
                 t0 = rows[0][1]
                 for idx, ts, val in rows:
@@ -268,7 +270,7 @@ class AuditRegressionTests(unittest.TestCase):
             ep = Path(tmp) / "episode-20261213-000009-dddddddd.sqlite3"
             _make_synthetic_episode(ep, fps=30.0, n_frames=120, include_targets=True)
             # 将右腕第 30..59 帧（1 秒）改为偶数帧复用，模拟局部 1s 掉到 15fps，整体仍 >26fps
-            with sqlite3.connect(ep) as db:
+            with closing(sqlite3.connect(ep)) as db, db:
                 rows = db.execute("SELECT idx, value FROM samples ORDER BY idx").fetchall()
                 for idx, val in rows:
                     if 30 <= idx < 60 and idx % 2 == 1:
@@ -282,8 +284,8 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertTrue(any("right_wrist" in e and "1s 窗口" in e for e in res["errors"]), res["errors"])
 
     def test_episode_store_checks_mount_and_free_space(self):
-        store_bad_mount = EpisodeStore(Path("/media/mikasa/__unmounted_test_vol__/raw"))
-        with self.assertRaisesRegex(RuntimeError, "未挂载"):
+        store_bad_mount = EpisodeStore(Path("/media/test/__unmounted_test_vol__/raw"))
+        with patch.object(type(store_bad_mount.root), "is_mount", return_value=False), self.assertRaisesRegex(RuntimeError, "未挂载"):
             store_bad_mount.check_storage_ready()
 
         with TemporaryDirectory() as tmp:

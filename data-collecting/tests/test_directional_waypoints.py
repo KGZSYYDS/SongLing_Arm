@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'data-collecting'),str(ROOT/'.work/live-inference-deps')]
+sys.path[:0]=[str(ROOT/'data-collecting'),str(ROOT/'local/live-inference-deps')]
 from piperx_toolkit.deploy.directional_waypoints import DirectionalWaypointSelector
 from piperx_toolkit.deploy._vendor.pace import select_horizon
 

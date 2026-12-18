@@ -1,5 +1,6 @@
 """Validate every sample and every referenced JPEG; derive explicit future-state labels."""
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -20,6 +21,26 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b''):
             h.update(chunk)
         return h.hexdigest()
+
+
+def _task_starts(task, n, episode_id):
+    if isinstance(task, str):
+        return [(0, task)]
+    if not isinstance(task, list) or not task:
+        raise ValueError(f'Invalid task description: {episode_id}')
+    starts = []
+    for item in task:
+        if not isinstance(item, dict):
+            raise ValueError(f'Invalid task entry: {episode_id}')
+        start, prompt = item.get('start_frame'), item.get('task')
+        if type(start) is not int or start >= n or (starts and start <= starts[-1][0]):
+            raise ValueError(f'Invalid task start_frame: {episode_id}: {start}')
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f'Empty task description: {episode_id}:{start}')
+        starts.append((start, prompt.strip()))
+    if starts[0][0] != 0:
+        raise ValueError(f'First task must start at frame 0: {episode_id}')
+    return starts
 
 
 def prepare(
@@ -56,15 +77,20 @@ def prepare(
 
     output.mkdir(parents=True, exist_ok=True)
     episodes, reports = [], []
-    fallback_task = default_task.strip() or str(tasks.get('_default', '')).strip()
+    output_paths = set()
+    fallback_task = default_task.strip() or tasks.get('_default', '')
+    if isinstance(fallback_task, str):
+        fallback_task = fallback_task.strip()
     for path in sorted(source.glob('episode-*.sqlite3')):
-        task = str(tasks.get(path.stem, '')).strip() or fallback_task
-        placeholder = not bool(task)
+        task = tasks.get(path.stem, '')
+        if isinstance(task, str):
+            task = task.strip() or fallback_task
+        placeholder = task == ''
         if placeholder and not allow_placeholder:
             raise ValueError(f'Missing task description: {path.stem}')
         if placeholder:
             task = 'SMOKE TEST ONLY: perform the demonstrated manipulation.'
-        with connect(path) as db:
+        with closing(connect(path)) as db:
             integrity = db.execute('PRAGMA integrity_check').fetchone()
             if not integrity or integrity[0] != 'ok':
                 raise ValueError(f'SQLite integrity_check failed: {path.name}: {integrity}')
@@ -74,6 +100,7 @@ def prepare(
             rows = db.execute('SELECT idx,timestamp,value FROM samples ORDER BY idx').fetchall()
             if len(rows) != metadata['frames'] or len(rows) < max(2, shift + 1):
                 raise ValueError('Invalid episode length')
+            starts = _task_starts(task, len(rows) - shift, path.stem)
             states, target_vecs, stamps, sequences = [], [], [], []
             skews, target_valid, checked = [], 0, set()
             cam_unique_ids = {cam: set() for cam in CAMERAS}
@@ -161,14 +188,20 @@ def prepare(
         stamp_out = stamps[:n]
         seq_out = np.asarray(sequences[:n], np.int64)
 
-        name = path.stem + '.npz'
-        np.savez_compressed(output / name, state=state_out, action=action_out,
-                            timestamp=stamp_out, image_seq=seq_out)
+        # Split aligned pairs so the action horizon pads at each instruction boundary.
         digest = _sha256(path)
-        arrays_digest = _sha256(output/name)
-        episodes.append({'id':path.stem, 'source':os.path.relpath(path, output).replace('\\','/'),
-                         'sha256':digest, 'arrays':name, 'arrays_sha256':arrays_digest,
-                         'task':task, 'placeholder_task':placeholder})
+        for part, (start, prompt) in enumerate(starts):
+            stop = starts[part + 1][0] if part + 1 < len(starts) else n
+            episode_id = path.stem if len(starts) == 1 else f'{path.stem}.part{part + 1:02d}'
+            array_path = output / (episode_id + '.npz')
+            if array_path in output_paths:
+                raise ValueError(f'Duplicate episode output: {array_path.name}')
+            output_paths.add(array_path)
+            np.savez_compressed(array_path, state=state_out[start:stop], action=action_out[start:stop],
+                                timestamp=stamp_out[start:stop], image_seq=seq_out[start:stop])
+            episodes.append({'id':episode_id, 'source':os.path.relpath(path, output).replace('\\','/'),
+                             'sha256':digest, 'arrays':array_path.name, 'arrays_sha256':_sha256(array_path),
+                             'task':prompt, 'placeholder_task':placeholder})
         reports.append({'id':path.stem, 'source_frames':len(rows), 'training_frames':n,
                         'decoded_unique_images':len(checked), 'complete_targets':target_valid,
                         'max_skew_ms':max(skews), 'fps_observed':float(1/np.median(dt)),
@@ -197,7 +230,7 @@ if __name__ == '__main__':
     p=argparse.ArgumentParser()
     p.add_argument('--source',type=Path,default=ROOT.parent/'data')
     p.add_argument('--output',type=Path,default=Path(os.environ.get('PIPER_DATASET', str(ROOT/'data/piper_smoke'))))
-    p.add_argument('--tasks',type=Path,default=ROOT/'configs/tasks.json')
+    p.add_argument('--tasks',type=Path)
     p.add_argument('--task-id',type=str,default=os.environ.get('PIPER_TASK_ID', ''))
     p.add_argument('--action-source',choices=['targets', 'future_feedback'],default='future_feedback')
     p.add_argument('--action-shift-frames',type=int,default=None)
@@ -208,6 +241,9 @@ if __name__ == '__main__':
     p.add_argument('--allow-placeholder',action='store_true')
     p.add_argument('--report',type=Path,default=None)
     a=p.parse_args()
+    if a.tasks is None:
+        local_tasks = a.source / 'tasks.json'
+        a.tasks = local_tasks if local_tasks.is_file() else ROOT / 'configs/tasks.json'
     tasks = json.loads(a.tasks.read_text(encoding='utf-8-sig')) if a.tasks.is_file() else {}
     if not isinstance(tasks, dict):
         raise ValueError(f'Invalid tasks mapping: {a.tasks}')

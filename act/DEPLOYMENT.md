@@ -1,6 +1,6 @@
 # Check station A from Ubuntu
 
-Run these commands from the integrated repository on `feat/partner-a-windows-deploy`.
+Run these commands from the integrated repository on `feat/yk`.
 The Ubuntu machine needs a route to IML on the private network. The ACT WebSocket
 returns predictions only. It does not relay camera streams or control the robot.
 

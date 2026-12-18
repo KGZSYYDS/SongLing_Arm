@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path[:0]=[str(ROOT/'data-collecting'),str(ROOT/'.work/live-inference-deps')]
+sys.path[:0]=[str(ROOT/'data-collecting'),str(ROOT/'local/live-inference-deps')]
 import numpy as np
 from piperx_toolkit.deploy._vendor.pace import PaceConfig
 from piperx_toolkit.deploy._vendor.pace.calibration import calibrate

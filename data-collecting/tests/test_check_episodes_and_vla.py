@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import importlib.util
 import io
 import json
@@ -48,7 +48,7 @@ def _create_episode_db(
     base_time: float = 1700000000.0,
 ) -> Path:
     jpeg = _make_jpeg(width, height)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.executescript(
             """
             CREATE TABLE metadata (value TEXT NOT NULL);
@@ -149,6 +149,49 @@ class PrepareAndPiperDatasetTests(unittest.TestCase):
         cls.piper_sqlite = piper_sqlite
         cls.prepare_mod = _load_module("prepare_data_mod", PREPARE_SCRIPT)
 
+    def test_task_switch_preserves_feedback_pairs_and_limits_action_horizon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _create_episode_db(root / "episode-test.sqlite3", num_frames=6)
+            out = root / "prepared"
+            tasks = {path.stem: [{"start_frame": 0, "task": "打开收纳盒"},
+                                 {"start_frame": 2, "task": "将积木放进收纳盒"}]}
+            with redirect_stdout(io.StringIO()):
+                self.prepare_mod.prepare(root, out, tasks, report_path=root / "report.json")
+            ds = self.piper_sqlite.PiperDataset(out, horizon=3)
+            try:
+                self.assertEqual(ds.ends, [2, 5])
+                self.assertEqual(ds[1]["prompt"], "打开收纳盒")
+                self.assertEqual(ds[2]["prompt"], "将积木放进收纳盒")
+                np.testing.assert_allclose(ds[1]["actions"][:, 0], np.deg2rad([2, 2, 2]))
+                np.testing.assert_allclose(ds[2]["actions"][:, 0], np.deg2rad([3, 4, 5]))
+                np.testing.assert_array_equal(ds[1]["actions"][0], ds[2]["state"])
+                np.testing.assert_array_equal(ds.episodes[1]["image_seq"][0], [3, 3, 3])
+            finally:
+                ds.close()
+
+    def test_segment_does_not_overwrite_another_episode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _create_episode_db(root / "episode-a.sqlite3", num_frames=6)
+            _create_episode_db(root / "episode-a.part01.sqlite3", num_frames=6)
+            tasks = {"_default": "Pick up the block", path.stem: [
+                {"start_frame": 0, "task": "Open the box"},
+                {"start_frame": 2, "task": "Move the block"},
+            ]}
+            with self.assertRaisesRegex(ValueError, "Duplicate episode output"):
+                self.prepare_mod.prepare(root, root / "prepared", tasks, report_path=root / "report.json")
+            self.assertFalse((root / "prepared/manifest.json").exists())
+
+    def test_invalid_task_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = _create_episode_db(root / "episode-test.sqlite3", num_frames=6)
+            for bounds in ([], [1], [0, 0], [0, 3, 2], [0, 5], [0, 1.5]):
+                tasks = {path.stem: [{"start_frame": i, "task": "Place plate"} for i in bounds]}
+                with self.subTest(bounds=bounds), self.assertRaises(ValueError):
+                    self.prepare_mod.prepare(root, root / "prepared", tasks, report_path=root / "report.json")
+
     def test_prepare_supports_default_task_and_dataset_caches_connections(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -221,9 +264,10 @@ class PrepareAndPiperDatasetTests(unittest.TestCase):
                     self.assertEqual(len(open_calls), 2)
                     self.assertEqual(len(ds._db_cache), 1)
 
-                    # 模拟 fork 后 PID 变化，自动重建本进程连接而不复用旧缓存
-                    ds._db_pid = os.getpid() + 99999
-                    _ = ds[4]
+                    # The simulated parent still owns the old connection in this process.
+                    with closing(next(iter(ds._db_cache.values()))):
+                        ds._db_pid = os.getpid() + 99999
+                        _ = ds[4]
                     self.assertEqual(len(open_calls), 3)
                     self.assertEqual(ds._db_pid, os.getpid())
 

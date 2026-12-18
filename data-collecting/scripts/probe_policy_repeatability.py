@@ -8,7 +8,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT/'.work/live-inference-deps'), str(ROOT/'vla/scripts')]
+sys.path[:0] = [str(ROOT/'local/live-inference-deps'), str(ROOT/'vla/scripts')]
 
 import numpy as np
 from piper_inference import resize_observation

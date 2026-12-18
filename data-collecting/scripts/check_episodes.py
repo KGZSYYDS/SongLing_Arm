@@ -391,7 +391,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--max-gap-ms", type=float, default=70.0, help="相邻帧最大允许时间间隔（毫秒，默认 70）")
     parser.add_argument("--min-unique-fps", type=float, default=25.0, help="三路相机最低唯一有效帧率门槛（默认 25.0，正式可设 28.5）")
-    parser.add_argument("--require-targets", action="store_true", help="强制校验双臂主臂 targets 100% 完整")
+    parser.add_argument("--require-targets", action="store_true", help="要求每一帧都包含两侧主臂目标")
     parser.add_argument("--allow-mock", action="store_true", help="允许检查 mock 录制（默认拒绝）")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式输出完整报告")
     args = parser.parse_args(argv)

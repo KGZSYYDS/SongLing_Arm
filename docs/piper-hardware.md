@@ -1,6 +1,6 @@
 # 松灵 PiPER 机械臂接口与主从同构阅读手册
 
-本项目的目标是用一台臂示教，让另一台臂稳定复现抓取动作，再用 D435 记录图像、从臂实际状态和控制目标。当前先完成 [CURRENT.md](CURRENT.md) 的第 1 步。两台臂的铭牌型号、固件和末端附件需要现场填写。本手册把松灵的标准 PiPER 双臂示例和本项目的电脑转发代码分别讲解。
+本项目的目标是用一台臂示教，让另一台臂稳定复现抓取动作，再用 D435 记录图像、从臂实际状态和控制目标。采集前请按照[桌面采集说明](../README.md)核对相机位置、关节方向和夹爪开合。两台臂的铭牌型号、固件和末端附件需要现场填写。本手册把松灵的标准 PiPER 双臂示例和本项目的电脑转发代码分别讲解。
 
 ## 阅读顺序
 
@@ -44,7 +44,7 @@ piper_sdk 解码和封装报文
 - **USB-CAN 后端**决定程序怎样找到适配器。Linux 的 SocketCAN 常用 `can0`、`can1`。采集界面优先按 USB 适配器序列号识别通道。每次换插口或重插适配器后，先用读数确认选中了哪台臂。
 - **SDK 版本、固件版本和协议版本分别确认。** 工作区 SDK 版本为 `0.7.0a1`。实测当前接上的机械臂固件为 `S-V1.9-1`，项目入口使用 `C_PiperInterface_V3`。另一台臂的版本要单独查询。松灵要求固件 `1.8-8` 及以上使用 V3。
 
-[官方 SDK 中文入口](<piper_sdk/README(ZH).MD>) · [V3 接口](piper_sdk/assets/V3/INTERFACE_V3.MD) · [V3 报文变更](piper_sdk/assets/V3/CHANGELOG-V3.MD) · [松灵产品手册入口](https://global.agilex.ai/pages/agilex-robotics-document-center)
+[官方 SDK 中文入口](<../piper_sdk/README(ZH).MD>) · [V3 接口](../piper_sdk/assets/V3/INTERFACE_V3.MD) · [V3 报文变更](../piper_sdk/assets/V3/CHANGELOG-V3.MD) · [松灵产品手册入口](https://global.agilex.ai/pages/agilex-robotics-document-center)
 
 ### 项目里两个 Piper 文件夹
 
@@ -65,15 +65,15 @@ PYTHONPATH=piper_sdk:data-collecting .venv/bin/python -c "import piper_sdk, pipe
 
 ### 图 1　官方双臂接线示意
 
-![松灵官方双臂接线图。上方主臂和下方从臂分别接电源，两台臂的 CAN_H 和 CAN_L 接入同一条 CAN 总线，USB-CAN 模块接电脑。](piper_sdk/assets/pictures/wire_connection.PNG)
+![松灵官方双臂接线图。上方主臂和下方从臂分别接电源，两台臂的 CAN_H 和 CAN_L 接入同一条 CAN 总线，USB-CAN 模块接电脑。](../piper_sdk/assets/pictures/wire_connection.PNG)
 
 图里红、黑线分别是供电正、负极。黄、蓝线是图示线束的 CAN_H、CAN_L。按实际线束和对应型号手册核验定义后断电接线。标准 PiPER 双臂 SDK 示例使用一条共享 CAN 总线，一只 USB-CAN 适配器可以在电脑端观察总线。**PiPER-X 产品手册 `3.2 给出的是两台臂各自通过 USB-CAN 接同一台电脑的说明。** 以铭牌对应手册确认现场拓扑。该章节没有给出标准 PiPER 示例的共享总线上电流程，接线和上电按适用手册执行。
 
-[官方双臂 SDK 原文](piper_sdk/assets/double_piper.MD) · [标准 PiPER 用户手册](https://cdn.shopify.com/s/files/1/0551/0630/6141/files/PIPER_Product_User_Manual_EN_1.pdf?v=1794214904) · [PiPER-X 手册 `3.2](https://cdn.shopify.com/s/files/1/0551/0630/6141/files/PIPER_X_USER_MANUAL.pdf?v=1791861496#page=26)
+[官方双臂 SDK 原文](../piper_sdk/assets/double_piper.MD) · [标准 PiPER 用户手册](https://cdn.shopify.com/s/files/1/0551/0630/6141/files/PIPER_Product_User_Manual_EN_1.pdf?v=1794214904) · [PiPER-X 手册 `3.2](https://cdn.shopify.com/s/files/1/0551/0630/6141/files/PIPER_X_USER_MANUAL.pdf?v=1791861496#page=26)
 
 ### 图 2　ArmRobotUA 官方联动设置界面
 
-![松灵官方 ArmRobotUA 主从设置界面。先进入联动控制，从下拉框选主臂或从臂，核对三个偏移值，再点击确认。](piper_sdk/assets/pictures/host_computer_set_ms.png)
+![松灵官方 ArmRobotUA 主从设置界面。先进入联动控制，从下拉框选主臂或从臂，核对三个偏移值，再点击确认。](../piper_sdk/assets/pictures/host_computer_set_ms.png)
 
 1. **分开配置。** 每次只连接要配置的那台臂。打开 ArmRobotUA 的「联动控制」，示教端选「主臂」，执行端选「从臂」。
 2. **看清三个偏移。** 标准 PiPER 的官方一主一从示例三个值都是 `0x00`。若设备用在多臂网络里，先记录现有配置，并按对应拓扑核对再改。
@@ -89,7 +89,7 @@ PYTHONPATH=piper_sdk:data-collecting .venv/bin/python -c "import piper_sdk, pipe
 
 图形界面的对应接口是 `MasterSlaveConfig(linkage_config, feedback_offset, ctrl_offset, linkage_offset)`，CAN ID 为 `0x470`。把源码中的 `MasterSlaveConfig(0xFA, 0, 0, 0)` 和 `MasterSlaveConfig(0xFC, 0, 0, 0)` 读成「分别把这条通道接的设备配置为主臂、从臂」。执行端同一时刻只接受一套运动指令来源。需要改用电脑主动控制从臂时，先停止原生联动，断电隔开主臂的控制链路，再按厂家流程切回电脑控制。
 
-[官方联动说明与示例图来源](https://github.com/agilexrobotics/piper_sdk/blob/master/assets/double_piper.MD) · [角色和偏移的 SDK 实现](piper_sdk/piper_sdk/interface/piper_interface_v2.py)
+[官方联动说明与示例图来源](https://github.com/agilexrobotics/piper_sdk/blob/master/assets/double_piper.MD) · [角色和偏移的 SDK 实现](../piper_sdk/piper_sdk/interface/piper_interface_v2.py)
 
 ## 4. CAN 报文与 SDK 接口
 
@@ -113,7 +113,7 @@ PYTHONPATH=piper_sdk:data-collecting .venv/bin/python -c "import piper_sdk, pipe
 
 SDK 的关节对象会把三帧合并成六轴，任一分组更新都能刷新这个对象的时间戳。**六个字段都有数值，或者整组时间戳在变，仍需检查三个分组是否都持续到达。** 本项目采集时使用每帧 SocketCAN 接收时间，三个关节分组到齐后再生成六轴记录。闭环跟随的超时条件应按实际控制周期另行确定。
 
-[官方 V3 CAN ID 定义](piper_sdk/piper_sdk/piper_msgs/msg_v3/can_id.py) · [官方 V3 主臂目标读取示例](piper_sdk/piper_sdk/demo/V3/piper_read_joint_ctrl.py) · [官方 V3 从臂反馈读取示例](piper_sdk/piper_sdk/demo/V3/piper_read_joint_state.py)
+[官方 V3 CAN ID 定义](../piper_sdk/piper_sdk/piper_msgs/msg_v3/can_id.py) · [官方 V3 主臂目标读取示例](../piper_sdk/piper_sdk/demo/V3/piper_read_joint_ctrl.py) · [官方 V3 从臂反馈读取示例](../piper_sdk/piper_sdk/demo/V3/piper_read_joint_state.py)
 
 ### 关节角、夹爪和速度的单位
 
@@ -127,7 +127,7 @@ SDK 的关节对象会把三帧合并成六轴，任一分组更新都能刷新�
 
 `JointCtrl(q1, q2, q3, q4, q5, q6)` 接受六个**绝对目标角**。例如主动控制时只想让 J6 增加 `0.5°`，应先读从臂的六轴当前值，在第六个原始值上加 `500`，其他五个目标保留为当前值。官方示例里的零角度是绝对目标，实机逐轴点动用这个仓库的 `jog`，它从当前反馈构造目标。夹爪位置由 `GripperCtrl` 单独发送，普通宽度接口的 `set_zero=0x00` 表示本次不写零位。
 
-[夹爪和 MOVE 模式的 V3 说明](piper_sdk/assets/V3/INTERFACE_V3.MD) · [ToolKit 单位转换](data-collecting/piperx_toolkit/env/units.py)
+[夹爪和 MOVE 模式的 V3 说明](../piper_sdk/assets/V3/INTERFACE_V3.MD) · [ToolKit 单位转换](../data-collecting/piperx_toolkit/env/units.py)
 
 ### 区分角色、运动模式和使能
 
@@ -136,7 +136,7 @@ SDK 的关节对象会把三帧合并成六轴，任一分组更新都能刷新�
 - **高跟随**在官方双臂示例里用 `is_mit_mode=0xAD`，该模式下速度百分比无效。V3 文档还用这个字段表示 MIT 开关。关节目标跟随看 `MOVE J` 的例子，逐电机 MIT 力矩和增益控制对应 `MOVE M`，编码为 `0x06`。
 - **使能**决定电机是否可以执行目标。发送 `EnableArm(7)` 后，查看六个实际使能反馈。`DisableArm(7)` 会释放保持力，臂可能下落。`DisconnectPort()` 或关闭 USB 通信只结束软件连接。厂家对从原生联动切回位置速度控制给了重置流程，SDK 的 `ResetPiper()` 说明也明确写到重置会释放保持力。按设备手册在确保机械臂有适当支撑的状态下切换。
 
-[松灵主从与切回位置速度模式说明](piper_sdk/assets/double_piper.MD) · [V3 运动模式](piper_sdk/assets/V3/INTERFACE_V3.MD)
+[松灵主从与切回位置速度模式说明](../piper_sdk/assets/double_piper.MD) · [V3 运动模式](../piper_sdk/assets/V3/INTERFACE_V3.MD)
 
 ## 5. Linux 实机验证与故障定位
 
@@ -230,7 +230,7 @@ b = 从臂参考角 − s × 主臂参考角
 
 输出中 `leader` 是主臂状态，`follower` 是从臂状态，`command` 是限步与平滑后算出的待发目标。数组前六位为弧度，第七位为夹爪值。先理解这三个量，再对照 `StepResult.target_joint_pos` 看映射之后、限步之前的目标。
 
-[遥操作入口](data-collecting/scripts/teleop_single_arm.py) · [关节映射与跟随循环](data-collecting/piperx_toolkit/teleop/leader_follower.py) · [单臂 SDK 封装](data-collecting/piperx_toolkit/env/piper_arm.py) · [ToolKit README](data-collecting/README.md)
+[遥操作入口](../data-collecting/scripts/teleop_single_arm.py) · [关节映射与跟随循环](../data-collecting/piperx_toolkit/teleop/leader_follower.py) · [单臂 SDK 封装](../data-collecting/piperx_toolkit/env/piper_arm.py) · [ToolKit README](../data-collecting/README.md)
 
 ## 7. 同构通过后怎么采集
 
@@ -244,4 +244,4 @@ b = 从臂参考角 − s × 主臂参考角
 
 现有 ToolKit 的单臂主从采集脚本已经把从臂状态写入 `joint_pos`，把准备下发的 `command_joint_pos` 写入 `action`。它的 RealSense 相机后端目前采集的是 RGB。项目里的 D435 预览可以同时显示两路流，深度窗口显示的是着色后的画面，原始深度保存和 RGB 对齐还要在采集阶段验证。后续录制时按项目要求使用统一时间基准或建立时钟映射，先通过短演示核对时间差、掉帧和画面位置。
 
-[单臂采集脚本](data-collecting/scripts/collect_leader_follower_single_arm.py) · [ToolKit 相机后端](data-collecting/piperx_toolkit/env/cameras.py) · [桌面同步采集入口](data_collect.py)
+[单臂采集脚本](../data-collecting/scripts/collect_leader_follower_single_arm.py) · [ToolKit 相机后端](../data-collecting/piperx_toolkit/env/cameras.py) · [桌面同步采集入口](../data_collect.py)

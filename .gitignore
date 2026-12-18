@@ -88,3 +88,10 @@ Thumbs.db
 /songling-arm_datasets-*/
 /models/
 /logs/
+/act_training/checkpoint_smoke.json
+/act_training/run_config.json
+/act_training/server_status_at_launch.json
+/vla/configs/tasks.local.json
+/vla/reports/*.json
+/vla/assets/**/piper/norm_stats.json
+/vla/assets/*/waypoint_execution.json
