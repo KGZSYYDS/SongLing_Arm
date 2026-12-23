@@ -1,14 +1,16 @@
 # Windows 双臂 VLA 部署
 
-本页用于已有推理服务的工位。录制演示时只需运行[采集程序](../README.md)。ACT 使用[独立入口](../act/README.md)。
+在机械臂子模块根目录运行 `python deploy_policy.py`，或在 VS Code 中直接运行同一个文件。程序会通过本机的 SSH 别名 `iml` 自动启动 π0.5 全参数 15000 步模型。默认指令为「将盘子移动到中央」。[采集程序](../README.md)和 [ACT 部署](../act/README.md)保留各自的入口。
 
 ## 启动前
 
 从机械臂子模块根目录运行命令。安装[部署依赖](../data-collecting/requirements-deployment-windows.txt)，核对 `local/device/desktop.json` 的三路相机、两条从臂和左右对应关系。「仅反馈」采集配置可以复用。实机执行时，即使主臂离线，也要保留 `left_target` 和 `right_target` 两个主臂目标 ID。关闭占用相机或 USB-CAN 的采集和调试窗口。
 
-默认服务为 `172.28.150.213:8001`。`python deploy_policy.py --preview` 复用采集程序的 Windows USB-CAN 监听，只读取反馈，不下发动作。
+确保本机 `ssh iml` 可用，已配置密钥或本机的 `~/.ssh/iml-askpass.cmd`。三路相机与 IML 模型并行启动。首次请求直接使用现场画面，不发送预热样本。冷启动需要加载权重，首轮计算可能较慢。默认 IML 实机模式收到预测时，若距观测已超过 0.6 秒，就丢弃该预测。加载期间按 Esc 可取消动作输出。
 
-**直接运行 `python deploy_policy.py` 会启动实机控制。** 不要用执行模式替代预览。默认先以 5% 速度比例回零双臂六关节。两臂均在零位 ±0.5° 内持续 0.5 秒后开始推理。回零不重新标定编码器，也不发送夹爪回零指令。
+**直接运行会启动实机控制。** 先确认双臂和夹爪活动范围已清空，急停可用，主臂不会抢控。核对模型、GPU、动作单位后，默认以 5% 速度比例回零双臂六关节。两臂均在零位 ±0.5° 内持续 0.5 秒后开始现场推理。回零不重新标定编码器，也不发送夹爪回零指令。
+
+中间的折线图以本次输入的实测姿态为零点，横轴为未来 50 帧，纵轴为预测值减去输入值。关节用度，夹爪用毫米，正值表示张开。拖动滑块可同步查看两侧姿态和选中帧的相对变化。图中是原始预测，实际下发轨迹见日志。仅看预测时可用 `python deploy_policy.py --preview`，模型和设备配置相同，USB-CAN 只监听，不回零、不发动作。
 
 | 控件或参数 | 行为 |
 | --- | --- |
@@ -21,7 +23,7 @@
 
 模型以弧度和米输出两条臂和夹爪的 14 维动作。各通道使用同一时间轴，连续提交 25 行并后台预取下一段。下一段按已执行行数衔接，预取结果不会打断当前段。PCHIP 插值和统一重定时保持通道同步，两个 CAN 通道消费同一采样点后才推进。
 
-默认 `--trajectory-speed-deg-s 10`、`--execution-rows 25`、`--output-hz 50`。高跟随模式 `0xAD` 下速度由上位机轨迹时标决定。夹爪插补速度上限为 0.1 m/s，扭矩为 1 N·m。检测到外部控制时仅提示。
+默认按模型时序执行（`--trajectory-speed-deg-s 0`），每段 25 行，输出频率 50 Hz。高跟随模式 `0xAD` 下速度由上位机轨迹时标决定。夹爪插补速度上限为 0.1 m/s，扭矩为 1 N·m。检测到外部控制时仅提示。
 
 日志和动作轨迹分别写入 `logs/deployment/*.log` 和同名 `.actions.jsonl`。`.work/live-inference/` 只存放当前状态和最近一次预览缓存。运行以下命令分析最近的轨迹，结果写入 `vla/reports/action_timing_latest.json`。
 
@@ -31,12 +33,6 @@ python data-collecting/scripts/analyze_policy_trace.py
 
 ## 服务器
 
-以下命令仅用于需要重启模型服务时。先确认没有同伴正在使用它。
+IML 使用 `~/YK/songling_inference/.venv`。项目位于 `~/YK/songling_pi05_20261215/`，服务脚本为 `vla_15k_20261222/scripts/serve_policy.py`，权重和归一化统计位于 `models/pi05_piper_full/songling_full_15000/14999/`。
 
-```bash
-ssh iml
-cd ~/YK/songling_training_20261207/songling_training_lora_30000steps
-vla/.venv-infer/bin/python scripts/restart_policy_server.py
-```
-
-服务器部署目录为 `models/pi05_piper_lora_30k/piper_20261202_lora_30k_run_20261207/29999/`，原训练输出在服务器 `vla/checkpoints/`。确认服务就绪后再连接。这个部署环境使用旧配置名，本分支的训练配置见[训练说明](README.md)。
+窗口通过 SSH 将本机 `127.0.0.1:18015` 转发到 IML 的 `127.0.0.1:8015`。关闭窗口会结束本次启动的服务并释放设备。仅在已有独立服务时同时指定 `--host` 和 `--port`。这会跳过 IML 的自动启动和模型核验，实机可能在服务就绪前开始回零，请在运行前自行核实模型和服务状态。

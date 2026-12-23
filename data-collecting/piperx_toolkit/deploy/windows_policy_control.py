@@ -5,7 +5,7 @@ drag-teach, or a replacement position command during shutdown.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 from queue import Queue, Empty
@@ -234,7 +234,7 @@ class WindowsPolicyControl:
         self.observation_not_before = wall
         return True
 
-    def request_home(self, *, resume_after=False):
+    def request_home(self, *, resume_after=False, from_collector=False):
         with self.gate.lock:
             if self.gate.closed:
                 raise RuntimeError('Control window has closed')
@@ -244,7 +244,7 @@ class WindowsPolicyControl:
             self.home_generation += 1
             self.mode = 'homing'
             self.homing = dict(state='homing', generation=self.home_generation,
-                               resume_after=resume_after, requested_at=time.time())
+                               resume_after=resume_after, requested_at=time.time(), from_collector=from_collector)
             for info in self.telemetry.values():
                 info.update(homed=False, home_generation=None)
             self.gate.start()
@@ -366,6 +366,9 @@ class WindowsPolicyControl:
     def observe_external_control(self, side, latest, now):
         ids = external_control_ids(latest, now)
         with self.gate.lock:
+            if ids and self.mode == 'homing' and self.homing.get('from_collector'):
+                self.gate.stop()
+                raise RuntimeError(f'检测到其他控制源 {hex_id(ids[0])}，已停止双臂回零')
             info = self.telemetry[side]
             previous = info.get('external_control_ids', [])
             info.update(external_control_ids=ids, external_control_present=bool(ids),
@@ -442,6 +445,16 @@ class WindowsPolicyControl:
             item = latest.get(address)
             return item[1] if item and now-item[0] < .15 and len(item[1]) >= size else None
 
+        @contextmanager
+        def stop_on_error():
+            try:
+                yield
+            except Exception as exc:
+                # Stop the peer before waiting for the failing USB reader to exit.
+                info['error'] = f'{label}：{exc}'
+                self.gate.stop()
+                raise
+
         next_send = 0.
         active_mode = None
         last_mode_send = float('-inf')
@@ -460,14 +473,13 @@ class WindowsPolicyControl:
             # Deployment is an active CAN node from startup. A passive adapter
             # cannot ACK a lone follower when the master is disconnected.
             # Opening active mode itself sends no position/enable/mode command.
-            with closing(bus), CANReceiver(bus, stop) as receiver:
+            with closing(bus), CANReceiver(bus, stop) as receiver, stop_on_error():
                 LOG.info('can_opened side=%s listen_only=false master_required=false', side)
                 monitor.set_status(side, label)
                 started = control_time()
                 while not stop.is_set():
                     frame, received_at, received_wall = receiver.read()
                     now = control_time()
-                    self.observe_external_control(side, latest, now)
                     if info['state'] != last_health_state or now-last_health_log >= 2:
                         LOG.info('arm_health side=%s state=%s targets=%s status=%s limits_received=%s '
                                  'external_control=%s rx_frames=%s bus_errors=%s measured=%s command=%s error=%s',
@@ -498,6 +510,7 @@ class WindowsPolicyControl:
                                 skipped = assembler.skipped
                                 sample = assembler.feed(address, payload, received_wall)
                                 monitor.add_can(side, sample, assembler.skipped-skipped, leader=assembler.leader)
+                    self.observe_external_control(side, latest, now)
                     with self.gate.lock:
                         enabled = self.gate.enabled and not self.gate.closed
                         packet = self.packet
@@ -551,6 +564,17 @@ class WindowsPolicyControl:
                         axes = '、'.join(f'J{i}' for i, m in enumerate(motors, 1) if m is None)
                         wait_for('waiting_motor_feedback', f'等待电机反馈（缺 {axes}）')
                         continue
+                    collector_home = mode == 'homing' and self.homing.get('from_collector')
+                    if collector_home:
+                        # A bus may have disappeared while switching out of listen-only mode.
+                        validate_controller_status(status, side)
+                        if info.get('home_targets') and not all(info['motor_enabled']):
+                            raise RuntimeError('回零途中电机失能，已停止下发')
+                        info['ready_at'] = min(latest[i][0] for i in (*required, *range(0x261, 0x267)))
+                        peer = 'right' if side == 'left' else 'left'
+                        if now - self.telemetry.get(peer, {}).get('ready_at', float('-inf')) >= .15:
+                            wait_for('waiting_feedback', f'等待{SIDES[peer]}臂就绪')
+                            continue
                     wait_since = None
                     info.pop('wait_reason', None)
                     is_home = mode == 'homing'
@@ -569,7 +593,8 @@ class WindowsPolicyControl:
                             continue
                         _, captured, published, generation = packet
                         row_index = None
-                    validate_controller_status(status, side)
+                    if not collector_home:
+                        validate_controller_status(status, side)
                     measured = np.r_[np.deg2rad([raw/1000 for part in q_parts for raw in unpack('>ii', part)]), unpack('>i', grip[:4])[0]/1_000_000]
                     info.update(measured=measured.tolist(), measured_at=now,
                                 limits_deg=[limits[i] for i in range(1, 7)])

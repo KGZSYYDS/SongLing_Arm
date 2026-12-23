@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 if hasattr(sys.stdout, "reconfigure"):
@@ -15,6 +16,12 @@ if hasattr(sys.stdout, "reconfigure"):
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "packages/openpi-client/src")]
 os.environ.setdefault("OPENPI_DATA_HOME", str(ROOT / ".cache/openpi"))
 os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", str(ROOT / ".cache/jax"))
+
+
+def _stop_on_disconnect():
+    # The Windows launcher owns this process through the SSH stdin pipe.
+    sys.stdin.buffer.read()
+    os._exit(0)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,6 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, force=True)
+    managed = os.environ.get("PIPER_MANAGED_SSH") == "1"
+    if managed:
+        threading.Thread(target=_stop_on_disconnect, daemon=True).start()
+        os.environ["JAX_PLATFORMS"] = "cuda"
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((args.host, args.port))
 
     checkpoint_dir = Path(args.checkpoint).expanduser().resolve()
     if not (checkpoint_dir / "params").exists():
@@ -75,6 +89,11 @@ def main(argv: list[str] | None = None) -> int:
         "gripper_unit": "meter",
         "action_horizon": int(train_config.model.action_horizon),
     }
+    if managed:
+        import jax
+        metadata["device"] = jax.devices()[0].platform
+        if metadata["device"] != "gpu":
+            raise RuntimeError("IML GPU unavailable")
 
     if args.record:
         policy = _policy.PolicyRecorder(policy, str(ROOT / "policy_records"))

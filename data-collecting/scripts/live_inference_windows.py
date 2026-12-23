@@ -47,7 +47,7 @@ def control_message(control):
     waiting = [f"{arm['label']} {arm['wait_reason']}" for arm in arms.values() if arm.get('wait_reason')]
     if waiting:
         return ' | '.join(waiting)
-    if control['mode'] == 'homing':
+    if control['mode'] == 'homing' and arms:
         return '双从臂回零中，完成后开始推理' if control['homing']['resume_after'] else '双从臂回零中'
     return ''
 
@@ -91,7 +91,7 @@ class LiveInference:
     def validate_server_metadata(self, metadata):
         pass
 
-    def __init__(self, args):
+    def __init__(self, args, *, can_worker_target=None):
         self.args = args
         self.output = args.output
         self.output.mkdir(parents=True, exist_ok=True)
@@ -113,10 +113,11 @@ class LiveInference:
                                                  auto_home=args.auto_home, home_speed_ratio=args.home_speed_ratio,
                                                  execution_rows=args.execution_rows,output_hz=args.output_hz,
                                                  trace_path=args.log_file.with_suffix('.actions.jsonl'))
+        self.stop = threading.Event()
         self.session = CaptureSession(EpisodeStore(self.output/'unused_recording_directory'),
                                       cameras, bindings,
-                                      can_worker_target=self.control.can_worker if self.control else None)
-        self.stop = threading.Event()
+                                      can_worker_target=(can_worker_target or self.control.can_worker)
+                                      if self.control else None)
         self.lock = threading.Lock()
         self.latest = None
         self.error = '等待同步观测和模型连接'
@@ -272,25 +273,113 @@ class LiveInference:
             self.control.request_home(resume_after=False)
 
 
+def arm_poses(fk, state, actions):
+    """Both arms in their own base coordinates (mm), observation followed by model rows."""
+    joints = np.vstack((state, actions)).reshape(-1, 2, 7)
+    xyz = np.zeros((len(joints), 2, 7, 3))
+    for frame, pair in enumerate(joints.tolist()):
+        for side, arm in enumerate(pair):
+            xyz[frame, side, 1:] = [link[:3] for link in fk.CalFK(arm[:6])]
+    return xyz
+
+
+def draw_arm_pose(canvas, title, color, poses, frame, grip_delta):
+    """Project onto the X–Z plane, keeping the scale fixed across the entire prediction."""
+    w, h = canvas.winfo_width(), canvas.winfo_height()
+    canvas.delete('all')
+    canvas.create_text(12, 16, text=title, anchor='w', fill=color, font=('Microsoft YaHei UI', 11, 'bold'))
+    if poses is None:
+        canvas.create_text(w/2, h/2, text='等待新预测', fill='#607489')
+        return
+    xz = poses[:, :, (0, 2)]
+    lo = np.minimum(xz.min(axis=(0, 1)), [-300, 0])
+    hi = np.maximum(xz.max(axis=(0, 1)), [200, 380])
+    scale = max(.01, min((w-36)/(hi[0]-lo[0]), (h-92)/(hi[1]-lo[1])))
+    unit = np.array([scale, -scale])
+    origin = np.array([w/2, (h-16)/2]) - (lo+hi)/2*unit
+    points = xz*unit + origin
+    for axis in range(2):
+        for tick in range(int(np.ceil(lo[axis]/100)), int(hi[axis]//100)+1):
+            v = origin[axis]+tick*100*unit[axis]
+            line = (v, 32, v, h-47) if axis == 0 else (10, v, w-10, v)
+            canvas.create_line(*line, fill='#b8cad6' if tick == 0 else '#e1ebf1')
+    canvas.create_line(*points[0].ravel(), fill='#8c9eac', width=3, dash=(6, 4))
+    canvas.create_line(*points[:, -1].ravel(), fill=color, width=2, dash=(2, 3))
+    canvas.create_line(*points[frame].ravel(), fill=color, width=4, joinstyle='round')
+    for x, z in points[frame]:
+        canvas.create_oval(x-4, z-4, x+4, z+4, outline=color, width=2, fill='white')
+    x, z = points[frame, -1]
+    canvas.create_oval(x-4, z-4, x+4, z+4, outline=color, fill=color)
+    delta = poses[frame, -1]-poses[0, -1]
+    canvas.create_text(w-12, 16, anchor='e', fill=color, text=f'末端位移 {np.linalg.norm(delta):.1f} mm')
+    canvas.create_text(w/2, h-31, fill='#30495d',
+                       text='   '.join(f'Δ{axis} {d:+.1f}' for axis, d in zip('XYZ', delta))+' mm')
+    canvas.create_text(w/2, h-12, fill='#30495d', text=f'夹爪变化 {grip_delta:+.1f} mm')
+
+
+def prediction_deltas(state, actions):
+    """Anchor all frames to the observation used for this prediction."""
+    delta = (np.asarray(actions) - state).reshape(-1, 2, 7)
+    return delta * np.array([180/np.pi]*6 + [1000])
+
+
+def draw_changes(canvas, delta, frame):
+    w, h = canvas.winfo_width(), canvas.winfo_height()
+    canvas.delete('all')
+    if delta is None:
+        canvas.create_text(w/2, h/2, text='等待预测变化曲线', fill='#607489')
+        return
+    # Both arms share a scale. Avoid magnifying sub-degree noise during holds.
+    joint_span = max(5., np.ceil(abs(delta[:, :, :6]).max()/5)*5)
+    grip_span = max(5., np.ceil(abs(delta[:, :, 6]).max()/5)*5)
+    row = (h-52)/7
+    for side, (label, color) in enumerate((('左臂', '#007b79'), ('右臂', '#4b5ab2'))):
+        start = side*w/2
+        x = np.linspace(start+44, start+w/2-64, len(delta)+1)
+        canvas.create_text(start+8, 15, text=label, fill=color, anchor='w',
+                           font=('Microsoft YaHei UI', 10, 'bold'))
+        canvas.create_text(start+w/2-8, 15, anchor='e', fill='#536a7c',
+                           text=f'±{joint_span:g}°   夹爪 ±{grip_span:g} mm')
+        for tick in (0, len(delta)//2, len(delta)):
+            canvas.create_line(x[tick], 30, x[tick], h-22, fill='#e2e9ef')
+            canvas.create_text(x[tick], h-10, text=str(tick) if tick else '输入', fill='#607489')
+        canvas.create_line(x[frame], 30, x[frame], h-22, fill=color, dash=(3, 3))
+        for i in range(7):
+            center = 30 + (i+.5)*row
+            values = delta[:, side, i]
+            span = grip_span if i == 6 else joint_span
+            y = center - np.r_[0., values]*(row*.42/span)
+            canvas.create_text(start+8, center, text='夹爪' if i == 6 else f'J{i+1}',
+                               anchor='w', fill='#30495d')
+            canvas.create_line(x[0], center, x[-1], center, fill='#b8cad6')
+            canvas.create_line(*np.column_stack((x, y)).ravel(), fill=color, width=2)
+            px, py = x[frame], y[frame]
+            canvas.create_oval(px-3, py-3, px+3, py+3, fill=color, outline='')
+            value = round(float(values[frame-1]), 1)
+            canvas.create_text(start+w/2-8, center, anchor='e', fill=color,
+                               text=f'{value:+.1f}' if value else '0')
+
+
 def show_preview(runtime):
     import tkinter as tk
     from tkinter import ttk
+    from piper_sdk import C_PiperForwardKinematics
     root = tk.Tk()
     label = runtime.args.policy_label
     root.title(f'PiPER {label} 实时推理控制' if runtime.control else f'PiPER {label} 实时推理预览')
-    root.geometry('1360x820')
+    root.geometry(f'{min(1360, root.winfo_screenwidth()-32)}x{min(820, root.winfo_screenheight()-80)}')
     root.minsize(1100, 680)
     root.option_add('*Font', '{Microsoft YaHei UI} 10')
     speed = runtime.args.trajectory_speed_deg_s
     timing = f'{speed:g}°/s' if speed else '关节按模型帧率执行 · 夹爪限速保留'
     heading = (label+' · 双从臂 + 三相机 · 同步轨迹平滑 · '+timing if runtime.control
                else f'双从臂 + 三相机 · 实时 {label} 推理（只读预览）')
-    ttk.Label(root, text=heading, font=('Microsoft YaHei UI', 15, 'bold')).pack(pady=8)
+    ttk.Label(root, text=heading, font=('Microsoft YaHei UI', 14, 'bold')).pack(pady=4)
     server = ttk.Label(root)
     server.pack()
-    ttk.Label(root, text=f'日志：{runtime.args.log_file}', wraplength=1300).pack()
+    ttk.Label(root, text=f'日志：{runtime.args.log_file}', wraplength=1060).pack()
     pictures = ttk.Frame(root)
-    pictures.pack(fill='x', padx=10, pady=8)
+    pictures.pack(fill='x', padx=10, pady=4)
     labels = {}
     for i, (name, title) in enumerate(zip(CAMERAS, ('前视 front', '左腕 left_wrist', '右腕 right_wrist'))):
         box = ttk.LabelFrame(pictures, text=title+' · '+runtime.settings[name])
@@ -300,16 +389,32 @@ def show_preview(runtime):
         labels[name].pack(fill='both', expand=True)
     status = ttk.Label(root, text='连接设备中', foreground='#165d28', wraplength=1300)
     status.pack(fill='x', padx=14, pady=5)
-    table = ttk.Treeview(root, columns=('axis', 'current', 'prediction', 'delta', 'sent'), show='headings', height=14)
-    for key, title in zip(('axis', 'current', 'prediction', 'delta', 'sent'), ('关节 / 夹爪', '当前反馈（° / mm）', '同步平滑目标（° / mm）', '平滑目标 - 当前（° / mm）', '实际下发目标（° / mm）')):
-        table.heading(key, text=title)
-        table.column(key, width=220, anchor='center')
-    for side in SIDES:
-        for i in range(7):
-            table.insert('', 'end', iid=f'{side}{i}', values=(f'{"左" if side=="left" else "右"}臂 {"夹爪" if i==6 else "J"+str(i+1)}', '—', '—', '—'))
-    table.pack(fill='both', expand=True, padx=12, pady=5)
+    body = ttk.Frame(root)
+    body.pack(fill='both', expand=True, padx=12, pady=(0, 8))
+    body.rowconfigure(1, weight=1)
+    for column, weight in enumerate((1, 2, 1)):
+        body.columnconfigure(column, weight=weight, uniform='panels')
+    legend = ttk.Frame(body)
+    legend.grid(row=0, column=0, columnspan=3, sticky='ew', pady=(0, 5))
+    ttk.Label(legend, text='灰虚线为输入姿态 · 彩线为预测    |    相对输入的变化量 · 关节 ° / 夹爪 mm').pack(side='left')
+    horizon = tk.IntVar(value=50)
+    frame_label = ttk.Label(legend, width=16, anchor='e')
+    frame_label.pack(side='right')
+    tk.Scale(legend, from_=1, to=50, variable=horizon, orient='horizontal', showvalue=False,
+             length=180, width=10, highlightthickness=0).pack(side='right', padx=6)
+    age = ttk.Label(legend, foreground='#536a7c')
+    age.pack(side='right', padx=6)
+    panels = []
+    for column, title, color in ((0, '左臂', '#007b79'), (2, '右臂', '#4b5ab2')):
+        canvas = tk.Canvas(body, width=1, height=1, bg='#f6f9fb', highlightthickness=0)
+        canvas.grid(row=1, column=column, sticky='nsew')
+        panels.append((canvas, title, color))
+    fk = C_PiperForwardKinematics()
+    poses = delta = drawn = last_report = None
+    chart = tk.Canvas(body, width=1, height=1, bg='white', highlightthickness=0)
+    chart.grid(row=1, column=1, sticky='nsew', padx=6)
     footer = ttk.Label(root, text=('等待模型动作；停止或关窗后停发。' if runtime.control else '只返回预测动作，CAN 处于硬件监听模式。关闭窗口释放相机和 USB-CAN。'), foreground='#6b4b00', wraplength=1300)
-    footer.pack(before=table, fill='x', padx=12, pady=7)
+    footer.pack(before=body, fill='x', padx=12, pady=3)
     if runtime.control:
         bar = ttk.Frame(root)
         # Keep stop/resume above the camera/table area on smaller displays.
@@ -334,13 +439,14 @@ def show_preview(runtime):
     previous = {}
 
     def refresh():
+        nonlocal poses, delta, drawn, last_report
         server.configure(text=f'{runtime.server_name} {runtime.args.host}:{runtime.args.port}  |  指令：{runtime.args.prompt}')
         snapshot = runtime.session.monitor.snapshot()
         for name in CAMERAS:
             frame = snapshot['sample']['cameras'].get(name)
             if frame and frame.get('jpeg') and frame['jpeg'] is not previous.get(name):
                 image = Image.open(BytesIO(frame['jpeg'])).convert('RGB')
-                image.thumbnail((420, 265))
+                image.thumbnail((420, max(118, min(265, root.winfo_height()-580))))
                 photos[name] = ImageTk.PhotoImage(image)
                 labels[name].configure(image=photos[name], text='')
                 previous[name] = frame['jpeg']
@@ -350,35 +456,21 @@ def show_preview(runtime):
                              for name, s in sources.items())
         control = runtime.control.snapshot() if runtime.control else None
         with runtime.lock:
-            latest = runtime.latest
+            latest = None if runtime.error else runtime.latest
+        frame_index = horizon.get()
+        if control:
+            errors = any(arm.get('error') for arm in control['arms'].values())
+            expired = latest and latest[0]['capture_time'] < runtime.control.observation_not_before
+            if errors or expired or not control['enabled'] or control['mode'] != 'policy':
+                latest = None
         if latest:
             report, actions, _ = latest
             state = np.asarray(report['state'])
-            scale = np.asarray([180/np.pi]*6+[1000]+[180/np.pi]*6+[1000])
-            trajectory = control.get('trajectory') if control else None
-            selected = np.asarray(trajectory['target']) if trajectory and trajectory['target'] is not None else actions[0]
-            current, target, delta = state*scale, selected*scale, (selected-state)*scale
-            for side_index, side in enumerate(SIDES):
-                for i in range(7):
-                    k = side_index*7+i
-                    table.set(f'{side}{i}', 'current', f'{current[k]:.3f}')
-                    table.set(f'{side}{i}', 'prediction', f'{target[k]:.3f}')
-                    table.set(f'{side}{i}', 'delta', f'{delta[k]:+.3f}')
             period = report.get('result_period_ms')
             interval = f'{period:.0f} ms' if period is not None else '—'
             text = f'已推理 {report["count"]} 次  |  请求 {report["request_ms"]:.0f} ms  |  推理周期 {interval}  |  输入最大时差 {report["max_input_skew_ms"]:.1f} ms\n'
         else:
-            text = runtime.error+'\n'
-        # Keep feedback live during homing/stopped periods without inference.
-        with runtime.session.monitor.lock:
-            for side in SIDES:
-                joints = runtime.session.monitor.matcher.joints[side].samples
-                grips = runtime.session.monitor.matcher.grippers[side].samples
-                if joints and time.time()-joints[-1].timestamp < .25:
-                    for i, angle in enumerate(joints[-1].axes):
-                        table.set(f'{side}{i}', 'current', f'{angle:.3f}')
-                if grips and time.time()-grips[-1].timestamp < .25:
-                    table.set(f'{side}6', 'current', f'{grips[-1].value:.3f}')
+            text = (runtime.error or '等待新预测')+'\n'
         # Hardware errors and external-controller warnings must remain visible
         # even when no camera observation/inference has completed yet.
         if control:
@@ -387,27 +479,36 @@ def show_preview(runtime):
                 text = message+'\n'
             states = []
             for side, arm in control['arms'].items():
-                state = ARM_STATUS.get(arm['state'], '等待设备')
+                arm_status = ARM_STATUS.get(arm['state'], '等待设备')
                 if arm['state'] == 'homing' and 'home_error_deg' in arm:
-                    state += f'（最大误差 {arm["home_error_deg"]:.2f}°）'
-                states.append(f'{arm["label"]} {state} / {arm["sent_targets"]}次'
+                    arm_status += f'（最大误差 {arm["home_error_deg"]:.2f}°）'
+                states.append(f'{arm["label"]} {arm_status} / {arm["sent_targets"]}次'
                               +(f' / {arm["warning"]}' if arm.get('warning') else ''))
-                if arm.get('last_command') is not None:
-                    sent = np.asarray(arm['last_command'])*np.r_[[180/np.pi]*6, 1000]
-                    for i in range(7):
-                        table.set(f'{side}{i}', 'sent', f'{sent[i]:.3f}')
-            errors = any(arm.get('error') for arm in control['arms'].values())
             warnings = any(arm.get('warning') for arm in control['arms'].values())
             if not message and control.get('chunk_timing'):
                 trajectory=control['trajectory']
                 states.append(f'轨迹块 {trajectory["active_generation"]} / 帧 {trajectory["block_completed"]}/{trajectory["block_rows"]}')
-            footer.configure(text=' | '.join(states),
+            footer.configure(text=' | '.join(states) or '等待模型确认，机械臂尚未连接',
                              foreground='#b42318' if errors else '#966000' if warnings else '#165d28')
             status.configure(foreground='#b42318' if errors else '#165d28')
             (runtime.output/'control_status.json').write_text(json.dumps(control, indent=2, ensure_ascii=False), encoding='utf-8')
         status.configure(text=text+health)
-        if runtime.error and latest and not runtime.control:
-            footer.configure(text=runtime.error)
+        # Draw only from the published observation and model chunk, outside both control locks.
+        active = report if latest else None
+        if active is not last_report:
+            poses = arm_poses(fk, state, actions) if latest else None
+            delta = prediction_deltas(state, actions) if latest else None
+            last_report = active
+            drawn = None
+        size = (frame_index, body.winfo_width(), body.winfo_height())
+        if drawn != size:
+            frame_label.configure(text=f'预测第 {frame_index} / 50 帧')
+            draw_changes(chart, delta, frame_index)
+            for index, panel in enumerate(panels):
+                draw_arm_pose(*panel, poses[:, index] if latest else None, frame_index,
+                              delta[frame_index-1, index, 6] if latest else None)
+            drawn = size
+        age.configure(text=f'输入距今 {max(0., time.time()-report["capture_time"]):.1f} s' if latest else '')
         root.after(120, refresh)
 
     def close():

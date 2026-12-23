@@ -117,6 +117,23 @@ class Monitor:
             self.status[source].label = label
             self.status[source].error = error
 
+    def has_recent_feedback(self, arm, max_age):
+        with self.lock:
+            status = self.status[arm]
+            cutoff = time.monotonic() - max_age
+            return not status.error and all(times and times[-1] >= cutoff
+                                            for times in (status.times, status.grip_times))
+
+    def reset_can(self):
+        # A held leader target from before homing must not enter the next episode.
+        with self.lock:
+            for arm in self.layout["arms"]:
+                self.status[arm] = SourceStatus()
+                for buffers in (self.matcher.joints, self.matcher.grippers,
+                                self.matcher.target_joints, self.matcher.target_grippers):
+                    buffers[arm].samples.clear()
+                    buffers[arm].latest_time = float("-inf")
+
     def add_frame(self, name: str, frame: Frame) -> None:
         now = time.monotonic()
         with self.lock:
@@ -515,7 +532,10 @@ class CaptureSession:
     def __init__(self, store: EpisodeStore, cameras: dict[str, str], arms: dict[str, tuple[str, int, int | None]],
                  *, mock: bool = False, require_targets: bool = False, require_all_sources: bool = False,
                  can_worker_target=None):
-        args = CaptureSettings(mock=mock)
+        self.args = args = CaptureSettings(mock=mock)
+        self.arms = arms
+        self.can_stop = threading.Event()
+        self.can_threads = []
         require_all_sources = require_all_sources or require_targets
         self.stop = threading.Event()
         self.home_requests = {} if mock else {port: Queue() for port, _, _ in arms.values()}
@@ -542,29 +562,46 @@ class CaptureSession:
                 name: ([TARGET_IDS[0] + target] if target is not None else []) + [JOINT_IDS[0] + feedback]
                 for name, (_, feedback, target) in arms.items()
             }
-            channels: dict[str, dict[str, tuple[int, int | None]]] = {}
-            for name, (port, feedback, target) in arms.items():
-                channels.setdefault(port, {})[name] = (feedback, target)
             workers.extend((camera_worker, (name, serial, args)) for name, serial in cameras.items())
-            if can_worker_target is not None:
-                # 兼容 Partner A Windows 闭环部署传入的 6 参数 WindowsPolicyControl.can_worker
-                workers.extend((can_worker_target, (port, bindings, self.home_requests[port], args))
-                               for port, bindings in channels.items())
-            else:
-                workers.extend((can_worker, (port, bindings, args))
-                               for port, bindings in channels.items())
         self.threads = [threading.Thread(target=target, args=(*values, self.monitor, self.stop), daemon=True)
                         for target, values in workers]
         for thread in self.threads:
             thread.start()
+        if not mock:
+            self.start_can(arms, can_worker_target)
+
+    @property
+    def can_stopped(self):
+        return not any(thread.is_alive() for thread in self.can_threads)
+
+    def start_can(self, arms, can_worker_target=None):
+        """Switch CAN readers without restarting the camera processes."""
+        if self.stop.is_set() or not self.can_stopped:
+            raise RuntimeError("USB-CAN 尚未释放或采集已关闭")
+        if self.can_threads:
+            self.monitor.reset_can()
+        self.can_threads = []
+        self.can_stop.clear()
+        channels = {}
+        for name, (port, feedback, target) in arms.items():
+            channels.setdefault(port, {})[name] = (feedback, target)
+        for port, bindings in channels.items():
+            values = (port, bindings)
+            if can_worker_target is not None:
+                values += (self.home_requests[port],)
+            thread = threading.Thread(target=can_worker_target or can_worker,
+                                      args=(*values, self.args, self.monitor, self.can_stop), daemon=True)
+            self.can_threads.append(thread)
+            thread.start()
 
     def disconnect(self):
         self.stop.set()
+        self.can_stop.set()
         if self.monitor.writer is not None:
             self.monitor.stop_episode()
 
     @property
     def stopped(self):
         writer = self.monitor.writer
-        return (self.stop.is_set() and not any(thread.is_alive() for thread in self.threads)
+        return (self.stop.is_set() and self.can_stopped and not any(thread.is_alive() for thread in self.threads)
                 and (writer is None or writer.done.is_set()))

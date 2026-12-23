@@ -47,7 +47,7 @@ bash vla/scripts/train_cloud.sh pi05_piper_lora --exp-name trial_lora --num-trai
 bash vla/scripts/train_cloud.sh pi05_piper_full --exp-name trial_full --num-train-steps 30000 --batch-size 1
 ```
 
-同一实验续训时保留原实验名并添加 `--resume`。新实验使用不同的 `--exp-name`。旧的 `train_lora_cloud.sh` 引用了本分支未注册的 `pi05_piper_lora_30k`，请用上述入口。
+同一实验续训时保留原实验名并添加 `--resume`。新实验使用不同的 `--exp-name`。
 
 ## 检查训练环境
 

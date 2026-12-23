@@ -495,6 +495,93 @@ class WindowsPolicyControlTests(unittest.TestCase):
         self.assertEqual(deployment_args(['--execute']),['--execute'])
         self.assertEqual(deployment_args(['--host','127.0.0.1']),['--execute','--host','127.0.0.1'])
 
+    def test_vla_checks_model_before_opening_control_and_sends_no_dummy_input(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock, patch
+        import deploy_policy
+
+        with patch.object(sys, 'path', [str(ROOT/'data-collecting/scripts'), *sys.path]):
+            import live_inference_windows as live
+            def logs(finished):
+                yield b'server listening on 127.0.0.1:8015'
+                finished.wait(3)
+
+            process = Mock()
+            process.poll.return_value = None
+            session = Mock()
+            session.stopped = True
+            connection = Mock()
+            connection.recv.return_value = live.msgpack_numpy.packb({'device': 'cpu'})
+            with (patch('piper_debug.SONGLING_PYTHON', Path(sys.prefix)/'python.exe'),
+                  patch.object(deploy_policy, 'deployment_lock'),
+                  patch.object(deploy_policy, 'iml_service', return_value=nullcontext(process)),
+                  patch.object(live, 'connect', return_value=nullcontext(connection)),
+                  patch.object(live, 'load_device_settings', return_value={}),
+                  patch.object(live.CaptureApp, 'assignments', return_value=(
+                      dict.fromkeys(live.CAMERAS), {'left': ('a', 0, 0), 'right': ('b', 16, 16)})),
+                  patch.object(live, 'CaptureSession', return_value=session),
+                  patch.object(live, 'EpisodeStore'),
+                  patch.object(live, 'configure_logging'),
+                  patch.object(live, 'LatestArtifactWriter'),
+                  patch('piperx_toolkit.deploy.windows_policy_control.WindowsPolicyControl') as controller,
+                  patch.object(live.LiveInference, 'retry_model', lambda runtime: runtime.stop.set()),
+                  patch.object(live.LiveInference, 'close'),
+                  patch.object(live, 'show_preview') as show):
+                def inspect(runtime):
+                    runtime.worker.join(2)
+                    self.assertFalse(runtime.worker.is_alive())
+                    self.assertIn('不匹配', runtime.error)
+                    self.assertFalse(runtime.verified.is_set())
+
+                show.side_effect = inspect
+                for flag in (['--port', '8001'], ['--host', 'localhost']):
+                    with (patch.object(sys, 'argv', ['deploy_policy.py', *flag]),
+                          self.assertLogs('piper.deployment', level='ERROR'),
+                          self.assertRaisesRegex(ValueError, '--host')):
+                        deploy_policy.main()
+                    controller.assert_not_called()
+                for flags in ([], ['--preview']):
+                    finished = threading.Event()
+                    process.stdout = logs(finished)
+                    with (patch.object(sys, 'argv', ['deploy_policy.py', *flags]),
+                          self.assertLogs('piper.deployment', level='ERROR')):
+                        deploy_policy.main()
+                    finished.set()
+                    controller.return_value.can_worker.assert_not_called()
+                    connection.send.assert_not_called()
+                    args = show.call_args.args[0].args
+                    self.assertEqual(args.execute, not flags)
+                    self.assertEqual((args.host, args.port), ('127.0.0.1', 18015))
+                    self.assertEqual(args.prompt, '将盘子移动到中央')
+                    self.assertEqual(args.trajectory_speed_deg_s, 0)
+                    self.assertTrue(args.auto_home)
+                    self.assertEqual(args.home_speed_ratio, 5)
+
+    def test_prediction_plot_uses_input_baseline_for_both_arms(self):
+        from unittest.mock import patch
+        with patch.object(sys, 'path', [str(ROOT/'data-collecting/scripts'), *sys.path]):
+            from live_inference_windows import prediction_deltas
+        state = np.linspace(.01, .14, 14)
+        actions = np.tile(state, (50, 1))
+        actions[0, 1] += np.deg2rad(8)
+        actions[-1, 13] -= .004
+        delta = prediction_deltas(state, actions)
+        expected = np.zeros((50, 2, 7))
+        expected[0, 0, 1] = 8
+        expected[-1, 1, 6] = -4
+        np.testing.assert_allclose(delta, expected)
+
+    def test_vla_rejects_wrong_checkpoint_device_or_units(self):
+        from deploy_policy import check_model
+        metadata = dict(config='pi05_piper_full', device='gpu', action_horizon=50,
+                        checkpoint='/YK/songling_pi05_20261215/models/pi05_piper_full/songling_full_15000/14999',
+                        joint_unit='radian', gripper_unit='meter')
+        check_model(metadata)
+        for key, value in [('checkpoint', '4999'), ('device', 'cpu'), ('config', 'other'),
+                           ('action_horizon', 25), ('joint_unit', 'degree'), ('gripper_unit', 'mm')]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_model({**metadata, key: value})
+
     def test_deployment_joint_bytes_match_the_verified_debugger_backend(self):
         from unittest.mock import Mock
         from ui.piper_debug_core import Session,Profile
